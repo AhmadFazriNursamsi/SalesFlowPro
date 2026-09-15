@@ -10,7 +10,13 @@ export class GeminiAdapter implements AIProviderAdapter {
     }
 
     const endpoint = input.endpoint || 'https://generativelanguage.googleapis.com';
-    const model = input.modelName || getDefaultModel('GEMINI');
+    let model = input.modelName || getDefaultModel('GEMINI');
+
+    // Prevent obsolete deprecated models from failing at runtime
+    if (model === 'gemini-1.5-flash') {
+      model = getDefaultModel('GEMINI');
+    }
+
     const url = `${endpoint.replace(/\/+$/, '')}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     // Build Gemini contents payload
@@ -24,20 +30,39 @@ export class GeminiAdapter implements AIProviderAdapter {
         }
         if (m.toolCalls && m.toolCalls.length > 0) {
           for (const tc of m.toolCalls) {
-            parts.push({
+            const fcPart: any = {
               functionCall: {
                 name: tc.name,
-                args: tc.arguments
+                args: tc.arguments,
+                ...(tc.id ? { id: tc.id } : {})
               }
-            });
+            };
+            if (tc.thoughtSignature) {
+              fcPart.thoughtSignature = tc.thoughtSignature;
+            }
+            parts.push(fcPart);
           }
         }
         if (m.role === 'tool' && m.name) {
-          role = 'function';
+          role = 'user'; // Gemini v1beta expects 'user' role with functionResponse
+          let parsedResponse: any = m.content;
+          try {
+            parsedResponse = JSON.parse(m.content);
+          } catch {
+            parsedResponse = { content: m.content };
+          }
+          let responseObj: any;
+          if (Array.isArray(parsedResponse)) {
+            responseObj = { results: parsedResponse };
+          } else if (typeof parsedResponse === 'object' && parsedResponse !== null) {
+            responseObj = parsedResponse;
+          } else {
+            responseObj = { output: parsedResponse };
+          }
           parts.push({
             functionResponse: {
               name: m.name,
-              response: { content: m.content }
+              response: responseObj
             }
           });
         }
@@ -71,7 +96,8 @@ export class GeminiAdapter implements AIProviderAdapter {
       };
     }
 
-    const timeoutMs = input.parameters?.timeoutMs ?? 20000;
+    // Upstream timeout hierarchy: 30 seconds
+    const timeoutMs = input.parameters?.timeoutMs ?? 30000;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -92,11 +118,18 @@ export class GeminiAdapter implements AIProviderAdapter {
             404
           );
         }
-        if (res.status === 400 || res.status === 401 || res.status === 403 || errText.includes('API_KEY_INVALID') || errText.includes('PERMISSION_DENIED')) {
+        if (res.status === 401 || res.status === 403 || errText.includes('API_KEY_INVALID') || errText.includes('PERMISSION_DENIED')) {
           throw new AIProviderError(
             'Kredensial atau API key provider Gemini tidak valid atau tidak memiliki izin akses (HTTP 401/403).',
             'PROVIDER_INVALID_KEY',
             401
+          );
+        }
+        if (res.status === 400) {
+          throw new AIProviderError(
+            `Parameter atau format permintaan tidak valid untuk provider Gemini: ${errText.substring(0, 200)}`,
+            'INVALID_REQUEST',
+            400
           );
         }
         if (res.status === 429 || errText.includes('RESOURCE_EXHAUSTED')) {
@@ -104,6 +137,13 @@ export class GeminiAdapter implements AIProviderAdapter {
             'Batas kuota atau rate limit provider Gemini telah terlampaui (HTTP 429). Silakan coba beberapa saat lagi.',
             'PROVIDER_RATE_LIMITED',
             429
+          );
+        }
+        if (res.status === 408 || res.status === 504 || errText.includes('DEADLINE_EXCEEDED')) {
+          throw new AIProviderError(
+            'Permintaan ke provider Gemini melebihi batas waktu (timeout).',
+            'PROVIDER_TIMEOUT',
+            504
           );
         }
         if (res.status >= 500) {
@@ -133,9 +173,10 @@ export class GeminiAdapter implements AIProviderAdapter {
         }
         if (part.functionCall) {
           toolCalls.push({
-            id: `call_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            id: part.functionCall.id || `call_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             name: part.functionCall.name,
-            arguments: part.functionCall.args || {}
+            arguments: part.functionCall.args || {},
+            thoughtSignature: part.thoughtSignature || part.thought_signature
           });
         }
       }

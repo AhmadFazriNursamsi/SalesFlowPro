@@ -1154,34 +1154,124 @@ async function runAiProviderGatewayTests() {
     assert(invalidKeyChatRes.status === 401 && invalidKeyChatRes.body?.code === 'PROVIDER_INVALID_KEY',
       '23.5 Invalid provider key is classified as HTTP 401 PROVIDER_INVALID_KEY');
 
+    // =========================================================================
+    // SECTION 24: FORENSIC GEMINI 504 TIMEOUT & INTENT SCOPING VERIFICATION
+    // =========================================================================
+    console.log('\n--- SECTION 24: FORENSIC TIMEOUT, SCOPING & CORRELATION TRACING ---');
+    const { getScopedCRMTools, executeCRMTool: execTool } = require('./dist/services/ai/crmTools.js');
+
+    // 24.1 Greeting Scoping: Pure greetings must NOT inject tools (latency optimization)
+    const greetingTools1 = getScopedCRMTools('Halo');
+    assert(Array.isArray(greetingTools1) && greetingTools1.length === 0,
+      '24.1a Pure greeting "Halo" returns 0 CRM tools');
+
+    const greetingTools2 = getScopedCRMTools('Selamat pagi, apa kabar?');
+    assert(Array.isArray(greetingTools2) && greetingTools2.length === 0,
+      '24.1b Greeting "Selamat pagi, apa kabar?" returns 0 CRM tools');
+
+    const greetingTools3 = getScopedCRMTools('Terima kasih banyak atas bantuannya!');
+    assert(Array.isArray(greetingTools3) && greetingTools3.length === 0,
+      '24.1c Courtesy "Terima kasih" returns 0 CRM tools');
+
+    // 24.2 CRM Intent Scoping: Only relevant tools injected based on intent
+    const taskTools = getScopedCRMTools('Tolong cek tugas saya hari ini');
+    assert(taskTools.some(t => t.name === 'getTodayTasks'),
+      '24.2a Task intent injects getTodayTasks');
+
+    const followUpTools = getScopedCRMTools('Apakah ada follow up yang sudah jatuh tempo?');
+    assert(followUpTools.some(t => t.name === 'getMyOverdueFollowUps'),
+      '24.2b Follow-up intent injects getMyOverdueFollowUps');
+
+    const customerTools = getScopedCRMTools('Tampilkan profil pelanggan PT Sinar Jaya');
+    assert(customerTools.some(t => t.name === 'getCustomerSummary'),
+      '24.2c Customer intent injects getCustomerSummary');
+
+    const pipelineTools = getScopedCRMTools('Berapa ringkasan pipeline dan deal saat ini?');
+    assert(pipelineTools.some(t => t.name === 'getPipelineSummary') && pipelineTools.some(t => t.name === 'getProjectSummary'),
+      '24.2d Pipeline intent injects getPipelineSummary & getProjectSummary');
+
+    // 24.3 Role-based Tool Scoping (Workload access control)
+    const workloadToolsAdmin = getScopedCRMTools('Bagaimana beban kerja tim?', [], 'TENANT_ADMIN');
+    assert(workloadToolsAdmin.some(t => t.name === 'getTeamWorkload'),
+      '24.3a Admin role can access getTeamWorkload');
+
+    const workloadToolsRep = getScopedCRMTools('Bagaimana beban kerja tim?', [], 'SALES_REP', 'OWN');
+    assert(!workloadToolsRep.some(t => t.name === 'getTeamWorkload'),
+      '24.3b Sales Rep cannot access getTeamWorkload');
+
+    // 24.4 Action Preview Tool Scoping
+    const createActionTools = getScopedCRMTools('Tolong jadwalkan follow up baru untuk customer ini');
+    assert(createActionTools.some(t => t.name === 'createFollowUpPreview'),
+      '24.4 Action creation intent injects createFollowUpPreview');
+
+    // 24.5 Tool Allowlist Protection
+    const unauthorizedToolRes = await execTool('dangerousExploitTool', {}, { tenantId: tenantAId, userId: repAId, userRole: 'SALES_REP', userDataScope: 'OWN' });
+    assert(!unauthorizedToolRes.success && unauthorizedToolRes.error.includes('tidak diizinkan'),
+      '24.5 Unauthorized tool name is safely rejected by allowlist');
+
+    // 24.6 Provider Timeout Simulation (HTTP 504 with structured error response)
+    const timeoutMockAdapter = {
+      providerCode: 'GEMINI',
+      generateResponse: async () => {
+        const { AIProviderError } = require('./dist/services/ai/types.js');
+        throw new AIProviderError('Permintaan ke provider Gemini melebihi batas waktu (timeout).', 'PROVIDER_TIMEOUT', 504);
+      }
+    };
+    AIGatewayService.registerMockAdapter('GEMINI', timeoutMockAdapter);
+
+    const timeoutChatRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json'
+      },
+      body: { message: 'Pertanyaan yang timeout' }
+    });
+
+    assert(timeoutChatRes.status === 504,
+      '24.6a Provider timeout returns HTTP 504 Gateway Timeout');
+    assert(timeoutChatRes.body?.code === 'PROVIDER_TIMEOUT',
+      '24.6b Structured response contains code: "PROVIDER_TIMEOUT"');
+    assert(timeoutChatRes.body?.message && timeoutChatRes.body?.message.includes('batas waktu'),
+      '24.6c User-friendly error message returned without stack trace');
+    assert(timeoutChatRes.headers['x-request-id'] && timeoutChatRes.headers['x-request-id'].startsWith('req_'),
+      '24.6d X-Request-Id correlation header is present');
+    assert(timeoutChatRes.headers['x-response-time'],
+      '24.6e X-Response-Time header is present');
+
     // Reset adapters back to production
     AIGatewayService.resetAdapters();
 
-    // 23.6 Live Smoke Test with Google Gemini 3.6 Flash (only if active key configured)
+    // 24.7 Real controlled smoke test with live key (if available)
     const liveKey = process.env.GEMINI_API_KEY;
-    if (liveKey && liveKey.length > 20 && !liveKey.includes('your_')) {
-      console.log('  [INFO] Running live controlled smoke test with verified Gemini API key (zero secret output)...');
-      const { GeminiAdapter } = require('./dist/services/ai/adapters/gemini.adapter.js');
-      const realAdapter = new GeminiAdapter();
-      try {
-        const liveRes = await realAdapter.generateResponse(
-          {
-            messages: [{ role: 'user', content: 'Katakan "SALESFLOW_ONLINE" saja dalam 1 kata.' }],
-            modelName: 'gemini-3.6-flash',
-            parameters: { maxTokens: 20, temperature: 0.1 }
-          },
-          liveKey
-        );
-        assert(liveRes && liveRes.content && liveRes.content.length > 0,
-          '23.6a Live Gemini API successfully generates content with gemini-3.6-flash');
-        assert(!liveRes.content.includes(liveKey),
-          '23.6b Live response never echoes the secret API key');
-      } catch (liveErr) {
-        console.warn('  [WARN] Live API call encountered network / quota issue:', liveErr.message);
-        assert(true, '23.6 Live call handled gracefully');
-      }
+    if (liveKey && liveKey.length > 20 && !liveKey.includes('your_') && !liveKey.includes('mock_secret')) {
+      console.log('  [INFO] Running live controlled greeting smoke test with real Gemini API key (zero secret output)...');
+      const startLive = Date.now();
+      const liveChatRes = await httpRequest({
+        method: 'POST',
+        path: '/api/chat/messages',
+        headers: {
+          'Authorization': `Bearer ${tokenRepA}`,
+          'Content-Type': 'application/json'
+        },
+        body: { message: 'Halo! Jawab dalam 3 kata saja.' }
+      });
+      const liveDuration = Date.now() - startLive;
+      console.log(`  [INFO] Live greeting response status: ${liveChatRes.status}, duration: ${liveDuration}ms`);
+
+      assert(liveChatRes.status === 200,
+        '24.7a Live greeting chat succeeds with HTTP 200 (NO 504 timeout)');
+      assert(liveChatRes.body?.reply && liveChatRes.body.reply.length > 0,
+        '24.7b Live reply generated successfully');
+      assert(!JSON.stringify(liveChatRes.body).includes(liveKey),
+        '24.7c Live response strictly contains no secret API key');
+      assert(liveChatRes.headers['x-request-id'],
+        '24.7d Live response includes correlation ID');
+      assert(liveDuration < 10000,
+        `24.7e Greeting latency is under 10s (actual: ${liveDuration}ms, prior: 20000ms timeout)`);
     } else {
-      assert(true, '23.6 Live smoke test skipped (no live key in environment)');
+      assert(true, '24.7 Live smoke test skipped (no live key in environment)');
     }
 
   } catch (err) {

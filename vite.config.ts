@@ -30,6 +30,8 @@ export default defineConfig(() => {
           target: process.env.VITE_API_TARGET || (process.env.APP_ENV === 'test' ? 'http://localhost:5001' : (process.env.PORT ? `http://localhost:${process.env.PORT}` : 'http://localhost:5000')),
           changeOrigin: true,
           secure: false,
+          timeout: 60000,
+          proxyTimeout: 60000,
         }
       },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

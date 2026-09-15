@@ -47,7 +47,8 @@ export const chatApi = {
   sendMessage: async (
     message: string,
     conversationId?: string,
-    activeContext?: ActiveContext
+    activeContext?: ActiveContext,
+    signal?: AbortSignal
   ): Promise<{
     success: boolean;
     reply: string;
@@ -58,35 +59,81 @@ export const chatApi = {
     modelName?: string;
     tokensUsed?: { promptTokens: number; completionTokens: number; totalTokens: number };
     error?: string;
+    message?: string;
     code?: string;
+    correlationId?: string;
   }> => {
+    // 35-second client timeout hierarchy
+    const timeoutMs = 35000;
+    const internalController = new AbortController();
+    const timeoutId = setTimeout(() => {
+      internalController.abort(new Error('CLIENT_TIMEOUT'));
+    }, timeoutMs);
+
+    // If caller provided an AbortSignal, abort when caller signals
+    if (signal) {
+      if (signal.aborted) {
+        internalController.abort(signal.reason);
+      } else {
+        signal.addEventListener('abort', () => internalController.abort(signal.reason), { once: true });
+      }
+    }
+
     try {
       const res = await fetch(`${API_BASE}/chat/messages`, {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ message, conversationId, activeContext })
+        body: JSON.stringify({ message, conversationId, activeContext }),
+        signal: internalController.signal
       });
       const data = await res.json().catch(() => ({}));
+      const correlationId = res.headers.get('X-Request-Id') || data.correlationId;
+
       if (!res.ok) {
         return {
           success: false,
           reply: '',
           conversationId: conversationId || '',
           messageId: '',
-          error: data.error || `HTTP ${res.status}: Gagal memproses pesan AI`,
-          code: data.code
+          error: data.message || data.error || `HTTP ${res.status}: Gagal memproses pesan AI`,
+          message: data.message || data.error || `HTTP ${res.status}: Gagal memproses pesan AI`,
+          code: data.code || (res.status === 504 ? 'PROVIDER_TIMEOUT' : 'CHAT_PROCESSING_FAILED'),
+          correlationId
         };
       }
-      return data;
+      return {
+        ...data,
+        correlationId
+      };
     } catch (err: any) {
+      if (err.name === 'AbortError' || err.message === 'CLIENT_TIMEOUT' || internalController.signal.aborted) {
+        const isUserCancel = signal?.aborted;
+        return {
+          success: false,
+          reply: '',
+          conversationId: conversationId || '',
+          messageId: '',
+          error: isUserCancel
+            ? 'Permintaan dibatalkan oleh pengguna.'
+            : 'Layanan AI tidak merespons dalam batas waktu (35s timeout). Silakan coba lagi.',
+          message: isUserCancel
+            ? 'Permintaan dibatalkan oleh pengguna.'
+            : 'Layanan AI tidak merespons dalam batas waktu (35s timeout). Silakan coba lagi.',
+          code: isUserCancel ? 'USER_CANCELLED' : 'PROVIDER_TIMEOUT'
+        };
+      }
       console.error('[chatApi.sendMessage]', err);
       return {
         success: false,
         reply: '',
         conversationId: conversationId || '',
         messageId: '',
-        error: 'Gagal terhubung ke server chat SalesFlow Pro.'
+        error: 'Gagal terhubung ke server chat SalesFlow Pro.',
+        message: 'Gagal terhubung ke server chat SalesFlow Pro.',
+        code: 'NETWORK_ERROR'
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   },
 

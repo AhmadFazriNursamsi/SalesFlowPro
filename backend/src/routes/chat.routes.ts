@@ -3,6 +3,7 @@ import { pool } from '../db';
 import { AIGatewayService } from '../services/ai/aiGateway.service';
 import { AIExecutionContext, AIMessage, AIProviderError } from '../services/ai/types';
 import { logAudit } from '../utils/audit';
+import { RequestTracer } from '../utils/requestTracer';
 
 export const chatRoutes = Router();
 
@@ -27,6 +28,16 @@ function checkRateLimit(key: string, limit: number, windowMs: number): boolean {
 // 1. POST /api/chat/messages - Send message to AI Assistant
 // ---------------------------------------------------------------------------
 chatRoutes.post('/messages', async (req: any, res: any) => {
+  const tracer = new RequestTracer('req');
+  res.setHeader('X-Request-Id', tracer.correlationId);
+
+  let clientClosed = false;
+  req.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
   const userId = req.userId;
   const tenantId = req.userTenantId;
   const userRole = req.userRoleCode || req.userRole || 'SALES_REP';
@@ -34,7 +45,14 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
   const ip = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
 
   if (!userId || !tenantId) {
-    return res.status(401).json({ error: 'Unauthorized: Missing user or tenant context' });
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      message: 'Unauthorized: Missing user or tenant context',
+      error: 'Unauthorized: Missing user or tenant context',
+      correlationId: tracer.correlationId
+    });
   }
 
   // Rate limiting (User: 30 / 5m; Tenant: 100 / 5m; IP: 50 / 5m)
@@ -43,20 +61,38 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       !checkRateLimit(`tenant:${tenantId}`, 100, windowMs) ||
       !checkRateLimit(`ip:${ip}`, 50, windowMs)) {
     res.setHeader('Retry-After', '300');
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
     return res.status(429).json({
+      success: false,
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Terlalu banyak permintaan chat. Silakan tunggu beberapa menit.',
       error: 'Terlalu banyak permintaan chat. Silakan tunggu beberapa menit.',
-      code: 'RATE_LIMIT_EXCEEDED'
+      correlationId: tracer.correlationId
     });
   }
 
   const { message, conversationId, activeContext } = req.body || {};
 
   if (!message || typeof message !== 'string' || !message.trim()) {
-    return res.status(400).json({ error: 'Pesan tidak boleh kosong' });
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+    return res.status(400).json({
+      success: false,
+      code: 'INVALID_REQUEST',
+      message: 'Pesan tidak boleh kosong',
+      error: 'Pesan tidak boleh kosong',
+      correlationId: tracer.correlationId
+    });
   }
 
   if (message.length > 4000) {
-    return res.status(400).json({ error: 'Pesan terlalu panjang (maksimal 4000 karakter).' });
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+    return res.status(400).json({
+      success: false,
+      code: 'INVALID_REQUEST',
+      message: 'Pesan terlalu panjang (maksimal 4000 karakter).',
+      error: 'Pesan terlalu panjang (maksimal 4000 karakter).',
+      correlationId: tracer.correlationId
+    });
   }
 
   const connection = await pool.getConnection();
@@ -74,7 +110,14 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
         resolvedConvId = null; // Create new if invalid
       } else if (convRows[0].tenantId !== tenantId || convRows[0].userId !== userId) {
         connection.release();
-        return res.status(403).json({ error: 'Access denied: Conversation belongs to another user or tenant', code: 'CROSS_TENANT_ACCESS_DENIED' });
+        res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+        return res.status(403).json({
+          success: false,
+          code: 'CROSS_TENANT_ACCESS_DENIED',
+          message: 'Access denied: Conversation belongs to another user or tenant',
+          error: 'Access denied: Conversation belongs to another user or tenant',
+          correlationId: tracer.correlationId
+        });
       }
     }
 
@@ -130,8 +173,18 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       isPlatformUser: req.isPlatformUser
     };
 
-    // Execute via AI Gateway
-    const gatewayResult = await AIGatewayService.processChat(execContext, history, activeContext);
+    if (clientClosed) {
+      tracer.mark('client_aborted_early', 'SKIPPED');
+      return;
+    }
+
+    // Execute via AI Gateway with latency tracer
+    const gatewayResult = await AIGatewayService.processChat(execContext, history, activeContext, tracer);
+
+    if (clientClosed) {
+      tracer.mark('client_aborted_after_gateway', 'SKIPPED');
+      return;
+    }
 
     let actionPreviewRecord: any = null;
 
@@ -175,6 +228,9 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       ]
     );
 
+    tracer.mark('egress', 'SUCCESS');
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+
     res.json({
       success: true,
       conversationId: resolvedConvId,
@@ -183,29 +239,51 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       actionPreview: actionPreviewRecord,
       providerCode: gatewayResult.providerCode,
       modelName: gatewayResult.modelName,
-      tokensUsed: gatewayResult.tokensUsed
+      tokensUsed: gatewayResult.tokensUsed,
+      correlationId: tracer.correlationId
     });
   } catch (err: any) {
+    tracer.mark('error_handler', 'FAILED', { code: err.code || 'CHAT_PROCESSING_FAILED' });
+    tracer.logSummary('error');
     console.error('[Chat API] Error processing chat message:', err.message || err);
-    if (err instanceof AIProviderError || (err.code && String(err.code).startsWith('PROVIDER_'))) {
-      const statusCode = err.statusCode || (
-        err.code === 'PROVIDER_MODEL_NOT_FOUND' ? 404 :
-        err.code === 'PROVIDER_INVALID_KEY' ? 401 :
-        err.code === 'PROVIDER_RATE_LIMITED' ? 429 :
-        err.code === 'PROVIDER_NOT_CONFIGURED' ? 400 :
-        err.code === 'PROVIDER_TIMEOUT' ? 504 : 500
-      );
-      return res.status(statusCode).json({
-        success: false,
-        error: err.message,
-        code: err.code
-      });
+
+    let statusCode = 500;
+    let errCode = err.code || 'CHAT_PROCESSING_FAILED';
+    let userMessage = 'Gagal memproses pesan AI. Silakan coba sesaat lagi.';
+
+    if (err instanceof AIProviderError || (err.code && String(err.code).startsWith('PROVIDER_')) || err.code === 'CRM_TOOL_TIMEOUT') {
+      if (err.code === 'PROVIDER_TIMEOUT' || err.code === 'CRM_TOOL_TIMEOUT' || err.code === 'CHAT_REQUEST_TIMEOUT') {
+        statusCode = 504;
+        errCode = err.code === 'CRM_TOOL_TIMEOUT' ? 'CRM_TOOL_TIMEOUT' : 'PROVIDER_TIMEOUT';
+        userMessage = 'Layanan AI tidak merespons dalam batas waktu. Silakan coba lagi.';
+      } else if (err.code === 'PROVIDER_MODEL_NOT_FOUND') {
+        statusCode = 404;
+        userMessage = err.message || 'Model AI tidak ditemukan pada provider.';
+      } else if (err.code === 'PROVIDER_INVALID_KEY') {
+        statusCode = 401;
+        userMessage = 'Kredensial atau API key provider AI tidak valid.';
+      } else if (err.code === 'PROVIDER_RATE_LIMITED') {
+        statusCode = 429;
+        userMessage = 'Batas kuota layanan AI telah tercapai. Silakan coba beberapa saat lagi.';
+      } else if (err.code === 'PROVIDER_UNAVAILABLE') {
+        statusCode = 503;
+        userMessage = 'Layanan AI saat ini sedang tidak tersedia atau mengalami gangguan.';
+      } else if (err.code === 'PROVIDER_NOT_CONFIGURED') {
+        statusCode = 400;
+        userMessage = 'Layanan AI belum dikonfigurasi oleh administrator sistem.';
+      } else {
+        statusCode = err.statusCode || 500;
+        userMessage = err.message || userMessage;
+      }
     }
 
-    res.status(500).json({
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+    return res.status(statusCode).json({
       success: false,
-      error: 'Gagal memproses pesan AI. Silakan coba sesaat lagi.',
-      code: 'CHAT_PROCESSING_FAILED'
+      code: errCode,
+      message: userMessage,
+      error: userMessage,
+      correlationId: tracer.correlationId
     });
   } finally {
     connection.release();

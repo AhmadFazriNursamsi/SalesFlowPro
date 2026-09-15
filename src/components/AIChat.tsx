@@ -18,12 +18,31 @@ export const AIChat: React.FC = () => {
   ]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastCorrelationId, setLastCorrelationId] = useState<string | null>(null);
   const [activeProviderName, setActiveProviderName] = useState<string>('AI Gateway');
   const [actionResolvingId, setActionResolvingId] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Timer for loading state
+  useEffect(() => {
+    if (isLoading) {
+      setElapsedSeconds(0);
+      timerRef.current = setInterval(() => {
+        setElapsedSeconds(s => s + 1);
+      }, 1000);
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current);
+      setElapsedSeconds(0);
+    }
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [isLoading]);
 
   // Compute active page context from URL
   const pageContext = useMemo(() => {
@@ -84,9 +103,24 @@ export const AIChat: React.FC = () => {
     }
   }, [isOpen]);
 
+  const handleCancelRequest = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort('USER_CANCELLED');
+      abortControllerRef.current = null;
+    }
+    setIsLoading(false);
+  };
+
   const handleSendMessage = async (retryText?: string) => {
     const textToSend = retryText || inputValue;
     if (!textToSend.trim() || isLoading) return;
+
+    // Cancel any previous pending request
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort('NEW_MESSAGE_SENT');
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setErrorMessage(null);
     const userMsg: ChatMessage = {
@@ -106,12 +140,25 @@ export const AIChat: React.FC = () => {
       route: pageContext.route
     };
 
-    const res = await chatApi.sendMessage(userMsg.content, conversationId || undefined, activeCtx);
+    const res = await chatApi.sendMessage(
+      userMsg.content,
+      conversationId || undefined,
+      activeCtx,
+      controller.signal
+    );
 
     setIsLoading(false);
+    abortControllerRef.current = null;
+
+    if (res.correlationId) {
+      setLastCorrelationId(res.correlationId);
+    }
 
     if (!res.success) {
-      setErrorMessage(res.error || 'Terjadi kesalahan saat memproses jawaban AI.');
+      if (res.code === 'USER_CANCELLED') {
+        return;
+      }
+      setErrorMessage(res.message || res.error || 'Terjadi kesalahan saat memproses jawaban AI.');
       return;
     }
 
@@ -372,36 +419,53 @@ export const AIChat: React.FC = () => {
               </div>
             ))}
             
-            {/* Loading Indicator */}
+            {/* Loading Indicator with Timer & Cancel */}
             {isLoading && (
               <div className="flex justify-start">
-                <div className="bg-white border border-slate-200 rounded-2xl rounded-bl-sm px-4 py-3 shadow-sm flex items-center gap-2 text-xs text-slate-500 font-medium">
-                  <div className="flex gap-1 items-center">
-                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.3s]"></div>
-                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.15s]"></div>
-                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce"></div>
+                <div className="bg-white border border-slate-200 rounded-2xl rounded-bl-sm px-4 py-2.5 shadow-sm flex items-center justify-between gap-3 text-xs text-slate-500 font-medium w-full max-w-[86%]">
+                  <div className="flex items-center gap-2">
+                    <div className="flex gap-1 items-center">
+                      <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.3s]"></div>
+                      <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.15s]"></div>
+                      <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce"></div>
+                    </div>
+                    <span>Memproses data CRM... ({elapsedSeconds}s)</span>
                   </div>
-                  <span>Sedang memproses data CRM...</span>
+                  <button
+                    type="button"
+                    onClick={handleCancelRequest}
+                    className="text-[11px] font-semibold text-rose-600 hover:text-rose-800 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 transition-colors"
+                  >
+                    Batalkan
+                  </button>
                 </div>
               </div>
             )}
 
-            {/* Error Banner with Retry */}
+            {/* Error Banner with Retry and Correlation ID */}
             {errorMessage && (
-              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-[16px] text-rose-600 shrink-0">error</span>
-                  <span>{errorMessage}</span>
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex flex-col gap-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[16px] text-rose-600 shrink-0">error</span>
+                    <span>{errorMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lastUserMsg = [...messages].reverse().find(m => m.sender === 'user');
+                      if (lastUserMsg) handleSendMessage(lastUserMsg.content);
+                    }}
+                    className="shrink-0 text-indigo-700 underline font-semibold hover:text-indigo-900"
+                  >
+                    Coba Lagi
+                  </button>
                 </div>
-                <button
-                  onClick={() => {
-                    const lastUserMsg = [...messages].reverse().find(m => m.sender === 'user');
-                    if (lastUserMsg) handleSendMessage(lastUserMsg.content);
-                  }}
-                  className="shrink-0 text-indigo-700 underline font-semibold hover:text-indigo-900"
-                >
-                  Coba Lagi
-                </button>
+                {lastCorrelationId && (
+                  <div className="text-[10px] text-slate-400 font-mono pl-5">
+                    Support Ref: {lastCorrelationId}
+                  </div>
+                )}
               </div>
             )}
 

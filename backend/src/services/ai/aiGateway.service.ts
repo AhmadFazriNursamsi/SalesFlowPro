@@ -14,8 +14,9 @@ import {
 import { GeminiAdapter } from './adapters/gemini.adapter';
 import { OpenAIAdapter } from './adapters/openai.adapter';
 import { AnthropicAdapter } from './adapters/anthropic.adapter';
-import { CRM_TOOL_DEFINITIONS, executeCRMTool, CRMToolResult } from './crmTools';
+import { CRM_TOOL_DEFINITIONS, getScopedCRMTools, executeCRMTool, CRMToolResult } from './crmTools';
 import { validateModelSupport } from './modelCatalog';
+import { RequestTracer } from '../../utils/requestTracer';
 
 export class AIGatewayService {
   private static adapters: Map<string, AIProviderAdapter> = new Map<string, AIProviderAdapter>([
@@ -149,23 +150,31 @@ export class AIGatewayService {
   }
 
   /**
-   * Execute chat completion with function calling loop.
+   * Execute chat completion with intent-scoped function calling loop and latency tracing.
    */
   public static async processChat(
     context: AIExecutionContext,
     messages: AIMessage[],
-    activeContext?: { entityType?: string; entityId?: string; route?: string }
+    activeContext?: { entityType?: string; entityId?: string; route?: string },
+    tracer?: RequestTracer
   ): Promise<{
     reply: string;
     actionPreview?: CRMToolResult;
     providerCode: string;
     modelName: string;
     tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number };
+    correlationId?: string;
   }> {
     const startTime = Date.now();
     const providerConfig = await this.resolveActiveProvider(context.tenantId);
     const providerCode = providerConfig.providerCode.toUpperCase();
     const adapter = this.adapters.get(providerCode);
+
+    if (tracer) {
+      tracer.providerCode = providerCode;
+      tracer.modelName = providerConfig.modelName;
+      tracer.mark('provider_resolution', 'SUCCESS');
+    }
 
     if (!adapter) {
       throw new AIProviderError(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`, 'PROVIDER_NOT_CONFIGURED', 400);
@@ -179,7 +188,9 @@ export class AIGatewayService {
         'PROVIDER_MODEL_NOT_FOUND',
         404
       );
-      // Log failure in ai_usage_logs
+      if (tracer) {
+        tracer.mark('model_validation', 'FAILED', { error: 'PROVIDER_MODEL_NOT_FOUND' });
+      }
       await pool.query(
         `INSERT INTO ai_usage_logs (id, tenantId, userId, providerCode, modelName, latencyMs, status, errorMessage)
          VALUES (UUID(), ?, ?, ?, ?, ?, 'FAILED', ?)`,
@@ -188,8 +199,15 @@ export class AIGatewayService {
       throw err;
     }
 
+    if (tracer) {
+      tracer.mark('model_validation', 'SUCCESS');
+    }
+
     // Verify API Key in database secrets or server environment (strictly decrypted in memory)
     const apiKey = await this.resolveApiKey(providerCode, context.tenantId);
+    if (tracer) {
+      tracer.mark('secret_resolution', 'SUCCESS');
+    }
 
     // Parse parameters
     let params: any = {};
@@ -226,15 +244,25 @@ Aturan Ketat & Keamanan:
       content: this.sanitizePrompt(m.content)
     }));
 
+    const lastUserMsg = [...sanitizedMessages].reverse().find(m => m.role === 'user')?.content || '';
+    
+    // Select scoped CRM tools dynamically based on user intent and multi-turn context
+    const scopedTools = getScopedCRMTools(lastUserMsg, sanitizedMessages, context.userRole, context.userDataScope);
+    if (tracer) {
+      tracer.mark('tool_selection', 'SUCCESS', { scopedToolCount: scopedTools.length });
+    }
+
     const conversationHistory: AIMessage[] = [...sanitizedMessages];
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
     let finalContent = '';
     let generatedActionPreview: CRMToolResult | undefined;
 
-    // Tool calling iteration loop (max 3 rounds to avoid infinite loops)
+    // Tool calling iteration loop (max 3 rounds, max 5 tool executions to avoid loops)
     let rounds = 0;
     const maxRounds = 3;
+    let totalToolExecutions = 0;
+    const maxToolExecutions = 5;
 
     while (rounds < maxRounds) {
       rounds++;
@@ -242,20 +270,30 @@ Aturan Ketat & Keamanan:
       const aiRequest: AIRequest = {
         messages: conversationHistory,
         systemInstruction,
-        tools: CRM_TOOL_DEFINITIONS,
+        tools: scopedTools.length > 0 ? scopedTools : undefined,
         modelName: providerConfig.modelName,
         endpoint: providerConfig.endpoint || undefined,
         parameters: {
           temperature: params.temperature ?? 0.2,
           maxTokens: params.maxTokens ?? 2048,
-          timeoutMs: params.timeoutMs ?? 20000
+          timeoutMs: params.timeoutMs ?? 30000 // 30-second upstream timeout hierarchy
         }
       };
+
+      if (tracer) {
+        tracer.mark(`upstream_request_round_${rounds}`);
+      }
 
       let response: AIResponse;
       try {
         response = await adapter.generateResponse(aiRequest, apiKey);
       } catch (err: any) {
+        if (tracer) {
+          tracer.mark(`upstream_error_round_${rounds}`, 'FAILED', {
+            code: err.code || 'UNKNOWN'
+          });
+          tracer.logSummary('error');
+        }
         console.error(`[AI Gateway] Error calling ${providerCode}:`, err.message);
         // Log failure in ai_usage_logs
         await pool.query(
@@ -264,6 +302,10 @@ Aturan Ketat & Keamanan:
           [context.tenantId, context.userId, providerCode, providerConfig.modelName, Date.now() - startTime, err.message?.substring(0, 250)]
         ).catch(() => {});
         throw err;
+      }
+
+      if (tracer) {
+        tracer.mark(`upstream_response_round_${rounds}`, 'SUCCESS');
       }
 
       if (response.tokensUsed) {
@@ -282,6 +324,16 @@ Aturan Ketat & Keamanan:
         });
 
         for (const tc of response.toolCalls) {
+          if (totalToolExecutions >= maxToolExecutions) {
+            console.warn(`[AI Gateway] Reached max tool execution limit (${maxToolExecutions}). Skipping additional calls.`);
+            break;
+          }
+          totalToolExecutions++;
+
+          if (tracer) {
+            tracer.mark(`tool_execution_${tc.name}`);
+          }
+
           const toolResult = await executeCRMTool(tc.name, tc.arguments, context);
           if (toolResult.isActionPreview) {
             generatedActionPreview = toolResult;
@@ -301,6 +353,10 @@ Aturan Ketat & Keamanan:
     }
 
     const latencyMs = Date.now() - startTime;
+    if (tracer) {
+      tracer.mark('ai_gateway_complete', 'SUCCESS');
+      tracer.logSummary('info');
+    }
 
     // Log success in ai_usage_logs
     await pool.query(
@@ -327,7 +383,8 @@ Aturan Ketat & Keamanan:
         promptTokens: totalPromptTokens,
         completionTokens: totalCompletionTokens,
         totalTokens: totalPromptTokens + totalCompletionTokens
-      }
+      },
+      correlationId: tracer?.correlationId
     };
   }
 }

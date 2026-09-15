@@ -10,6 +10,8 @@ export interface CRMToolResult {
   actionPayload?: Record<string, any>;
 }
 
+export const CRM_TOOL_TIMEOUT_MS = 5000;
+
 export const CRM_TOOL_DEFINITIONS: AIToolDefinition[] = [
   {
     name: 'getMyOverdueFollowUps',
@@ -118,7 +120,178 @@ export const CRM_TOOL_DEFINITIONS: AIToolDefinition[] = [
   }
 ];
 
+const ALLOWED_TOOL_NAMES = new Set(CRM_TOOL_DEFINITIONS.map(t => t.name));
+
+/**
+ * Dynamically selects only relevant CRM tools based on intent and multi-turn context.
+ * Excludes all tools for pure greetings to ensure sub-3s inference latency.
+ */
+export function getScopedCRMTools(
+  message: string,
+  history: Array<{ role: string; content?: string; toolCalls?: any[]; actionPayload?: any }> = [],
+  userRole?: string,
+  userDataScope?: string
+): AIToolDefinition[] {
+  const normalized = (message || '').trim().toLowerCase();
+  if (!normalized) return [];
+
+  const isSupervisorOrAdmin =
+    userRole === 'SUPER_ADMIN' ||
+    userRole === 'TENANT_ADMIN' ||
+    userRole === 'SUPERVISOR' ||
+    userDataScope === 'TEAM' ||
+    userDataScope === 'ORGANIZATION';
+
+  // Check recent multi-turn context
+  const recentHistory = history.slice(-3);
+  const hadRecentToolCall = recentHistory.some(h => (h.toolCalls && h.toolCalls.length > 0) || h.actionPayload);
+  const contextMentionsAction = recentHistory.some(h => {
+    const c = (h.content || '').toLowerCase();
+    return c.includes('konfirmasi') || c.includes('preview') || c.includes('setuju') || c.includes('draft');
+  });
+
+  // Pure conversational greetings or courtesies
+  const isPureGreeting =
+    /^(halo|hai|hi|hello|hey|hei|assalamu'?alaikum|selamat (pagi|siang|sore|malam)|permisi|terima kasih|makasih|thanks|thank you|siapa kamu|siapa anda|kamu siapa|anda siapa|bantu saya|apa kabar|ping|tes|test)[.!?\s]*$/i.test(
+      normalized
+    );
+
+  if (isPureGreeting && !hadRecentToolCall && !contextMentionsAction) {
+    return [];
+  }
+
+  const selectedToolNames = new Set<string>();
+
+  // Intent patterns
+  const hasTaskIntent = /\b(tugas|task|pekerjaan|deadline|jatuh tempo|to do|todo|selesai|pending)\b/i.test(normalized);
+  const hasFollowUpIntent = /\b(follow.?up|tindak lanjut|hubungi kembali|reminder|overdue)\b/i.test(normalized);
+  const hasCustomerIntent = /\b(pelanggan|customer|klien|client|kontak|perusahaan|prospek)\b/i.test(normalized);
+  const hasProjectIntent = /\b(proyek|project|deal|peluang|opportunity)\b/i.test(normalized);
+  const hasPipelineIntent = /\b(pipeline|funnel|tahapan sales|omset|revenue)\b/i.test(normalized);
+  const hasWorkloadIntent = /\b(workload|beban kerja|beban tim|kapasitas tim|anggota tim)\b/i.test(normalized);
+  const hasVisitIntent = /\b(kunjungan|visit|meeting|bertemu|ketemu)\b/i.test(normalized);
+  const hasCreateIntent = /\b(buat|tambah|jadwalkan|create|agendakan|usulkan|catat|susun)\b/i.test(normalized);
+
+  if (hasFollowUpIntent) {
+    selectedToolNames.add('getMyOverdueFollowUps');
+    if (hasCreateIntent || contextMentionsAction) {
+      selectedToolNames.add('createFollowUpPreview');
+    }
+  }
+
+  if (hasTaskIntent) {
+    selectedToolNames.add('getTodayTasks');
+    if (hasCreateIntent || contextMentionsAction) {
+      selectedToolNames.add('createTaskPreview');
+    }
+  }
+
+  if (hasCustomerIntent) {
+    selectedToolNames.add('getCustomerSummary');
+    if (hasCreateIntent) {
+      if (hasFollowUpIntent) selectedToolNames.add('createFollowUpPreview');
+      if (hasVisitIntent) selectedToolNames.add('createVisitPreview');
+    }
+  }
+
+  if (hasVisitIntent) {
+    if (hasCreateIntent || contextMentionsAction) {
+      selectedToolNames.add('createVisitPreview');
+    }
+    selectedToolNames.add('getCustomerSummary');
+  }
+
+  if (hasProjectIntent) {
+    selectedToolNames.add('getProjectSummary');
+    selectedToolNames.add('getPipelineSummary');
+  }
+
+  if (hasPipelineIntent) {
+    selectedToolNames.add('getPipelineSummary');
+    selectedToolNames.add('getProjectSummary');
+  }
+
+  if (hasWorkloadIntent) {
+    if (isSupervisorOrAdmin) {
+      selectedToolNames.add('getTeamWorkload');
+    }
+    selectedToolNames.add('getTodayTasks');
+  }
+
+  // Multi-turn continuation support
+  if (hadRecentToolCall || contextMentionsAction) {
+    recentHistory.forEach(h => {
+      if (h.toolCalls) {
+        h.toolCalls.forEach((tc: any) => {
+          if (tc.name && ALLOWED_TOOL_NAMES.has(tc.name)) {
+            selectedToolNames.add(tc.name);
+          }
+        });
+      }
+    });
+  }
+
+  // If no CRM intent is detected and no active multi-turn tool context, do NOT inject tools (keeps greetings & general chat fast)
+  if (selectedToolNames.size === 0) {
+    return [];
+  }
+
+  // Filter definitions and enforce permissions
+  return CRM_TOOL_DEFINITIONS.filter(def => {
+    if (!selectedToolNames.has(def.name)) return false;
+    if (def.name === 'getTeamWorkload' && !isSupervisorOrAdmin) return false;
+    return true;
+  });
+}
+
+/**
+ * Execute CRM tool with strict 5-second per-tool timeout and allowlist validation
+ */
 export async function executeCRMTool(
+  toolName: string,
+  args: Record<string, any>,
+  context: AIExecutionContext
+): Promise<CRMToolResult> {
+  // Allowlist validation
+  if (!ALLOWED_TOOL_NAMES.has(toolName)) {
+    return {
+      success: false,
+      error: `Tool '${toolName}' tidak diizinkan atau tidak terdaftar.`
+    };
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<CRMToolResult>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`CRM_TOOL_TIMEOUT: Eksekusi tool '${toolName}' melebihi batas waktu ${CRM_TOOL_TIMEOUT_MS}ms.`);
+      (err as any).code = 'CRM_TOOL_TIMEOUT';
+      reject(err);
+    }, CRM_TOOL_TIMEOUT_MS);
+  });
+
+  try {
+    const result = await Promise.race([
+      executeToolInternal(toolName, args, context),
+      timeoutPromise
+    ]);
+    return result;
+  } catch (err: any) {
+    if (err?.code === 'CRM_TOOL_TIMEOUT' || err?.message?.includes('CRM_TOOL_TIMEOUT')) {
+      return {
+        success: false,
+        error: `CRM_TOOL_TIMEOUT: Eksekusi data CRM '${toolName}' melebihi batas waktu ${CRM_TOOL_TIMEOUT_MS}ms.`
+      };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Gagal mengeksekusi tool CRM.'
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function executeToolInternal(
   toolName: string,
   args: Record<string, any>,
   context: AIExecutionContext
