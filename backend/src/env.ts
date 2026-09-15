@@ -24,6 +24,7 @@ export const env = {
   DB_NAME: dbName,
   AUTH_SESSION_TTL_HOURS: parsedTtl,
   // AI Provider Secrets (Server-side only, never sent to client or database)
+  AI_SECRET_ENCRYPTION_KEY: process.env.AI_SECRET_ENCRYPTION_KEY || '',
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
   OPENAI_API_KEY: process.env.OPENAI_API_KEY || '',
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || '',

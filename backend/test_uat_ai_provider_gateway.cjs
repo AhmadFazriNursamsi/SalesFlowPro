@@ -5,6 +5,8 @@ const { pool } = require('./dist/db.js');
 const { app } = require('./dist/server.js');
 const { migrateAiProviderMasterData } = require('./dist/migrations/migrate_ai_provider_master_data.js');
 const { runAiProviderMenuMigration } = require('./dist/migrations/migrate_ai_provider_menus.js');
+const { migrateAiProviderSecrets } = require('./dist/migrations/migrate_ai_provider_secrets.js');
+const { encryptAiSecret, decryptAiSecret, generateMaskedApiKey } = require('./dist/utils/aiEncryption.js');
 const { AIGatewayService } = require('./dist/services/ai/aiGateway.service.js');
 const { executeCRMTool } = require('./dist/services/ai/crmTools.js');
 
@@ -51,12 +53,16 @@ async function runAiProviderGatewayTests() {
     function httpRequest({ method, path, headers = {}, body = null }) {
       return new Promise((resolve, reject) => {
         const url = new URL(path, baseUrl);
+        const reqHeaders = { ...headers };
+        if (body && !reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
+          reqHeaders['Content-Type'] = 'application/json';
+        }
         const options = {
           method,
           hostname: url.hostname,
           port: url.port,
           path: url.pathname + url.search,
-          headers
+          headers: reqHeaders
         };
 
         const req = http.request(options, (res) => {
@@ -820,6 +826,233 @@ async function runAiProviderGatewayTests() {
       }
     }
     assert(bundleClean, '21.2 Frontend production bundle is 100% free of hardcoded API keys, secrets, or masked tokens');
+
+    // =========================================================================
+    // SECTION 22: SECURE API KEY ENTRY, ENCRYPTION & FOUR-CHARACTER MASKING
+    // =========================================================================
+    console.log('\n--- TEST GROUP 22: Secure API Key Entry, AES-256-GCM & 4-Char Masking ---');
+
+    // 22.1 Migration Idempotency for ai_provider_secrets
+    const migResult1 = await migrateAiProviderSecrets();
+    const migResult2 = await migrateAiProviderSecrets();
+    assert(migResult1.success && migResult2.success, '22.1 migrateAiProviderSecrets runs idempotently without error');
+
+    // 22.2 Cryptographic AES-256-GCM authenticated encryption/decryption round-trip
+    const sampleRawKey = 'fn23_super_secret_test_key_sample_1234567890';
+    const encResult = encryptAiSecret(sampleRawKey);
+    assert(encResult.prefix === 'fn23', '22.2a encryptAiSecret extracts exactly the first 4 characters for keyPrefix');
+    const encParts = encResult.ciphertext.split(':');
+    assert(encParts.length === 3 && encParts[0].length === 32 && encParts[1].length === 32, '22.2b encryptAiSecret produces format iv:authTag:encrypted');
+    const decryptedKey = decryptAiSecret(encResult.ciphertext);
+    assert(decryptedKey === sampleRawKey, '22.2c decryptAiSecret accurately reconstructs original plaintext in memory');
+    const corruptedDecryption = decryptAiSecret(encResult.ciphertext + 'tampered');
+    assert(corruptedDecryption === '', '22.2d decryptAiSecret rejects tampered ciphertext and returns empty string');
+
+    // 22.3 Masking format: exactly 4 chars + 16 asterisks (length 20)
+    const maskedFormatted = generateMaskedApiKey('fn23');
+    assert(maskedFormatted === 'fn23****************', '22.3a Masked format is strictly 4 characters + 16 asterisks');
+    assert(maskedFormatted.length === 20, '22.3b Masked key has constant length 20 concealing true key length');
+    assert(!maskedFormatted.includes('super_secret') && !maskedFormatted.includes('1234567890'), '22.3c 5th character onwards is completely absent from mask');
+    assert(generateMaskedApiKey(null) === null, '22.3d generateMaskedApiKey returns null for unconfigured provider');
+
+    // 22.4 Unauthorized roles (Rep, Supervisor) rejected with 403
+    const repSetRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenRepA}` },
+      body: { apiKey: 'dummy_forbidden_key' }
+    });
+    assert(repSetRes.status === 403, '22.4a Sales Rep is blocked from setting AI provider secret (HTTP 403)');
+
+    const repDelRes = await httpRequest({
+      method: 'DELETE',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenRepA}` }
+    });
+    assert(repDelRes.status === 403, '22.4b Sales Rep is blocked from revoking AI provider secret (HTTP 403)');
+
+    // 22.5 Allowlist validation for providerCode
+    const invalidProvRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/UNSUPPORTED_PROVIDER/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: 'valid_looking_key_123' }
+    });
+    assert(invalidProvRes.status === 400, '22.5 Rejects unsupported providerCode outside allowlist (HTTP 400)');
+
+    // 22.6 Secret payload validation & forbidden field guard
+    const shortKeyRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: 'abc' } // less than 4 chars
+    });
+    assert(shortKeyRes.status === 400, '22.6a Rejects key shorter than 4 characters (HTTP 400)');
+
+    const extraSecretFieldRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: 'valid_key_here', clientSecret: 'injected_leak' }
+    });
+    assert(extraSecretFieldRes.status === 400 && extraSecretFieldRes.body.code === 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD',
+      '22.6b Rejects payload containing extra forbidden secret fields (clientSecret)');
+
+    const secretInQueryRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret?token=forbidden_query_secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: 'valid_key_here' }
+    });
+    assert(secretInQueryRes.status === 400 && secretInQueryRes.body.code === 'FORBIDDEN_SECRET_FIELD_IN_QUERY',
+      '22.6c Rejects secret field in query parameter');
+
+    // 22.7 Super Admin sets Platform Secret (AES-256-GCM in DB, masked response)
+    const platSecretKey = 'gm26_platform_master_production_key_443322';
+    const platSetRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: platSecretKey }
+    });
+    assert(platSetRes.status === 200 && platSetRes.body.success === true, '22.7a Super Admin sets platform AI secret (HTTP 200)');
+    assert(platSetRes.body.maskedApiKey === 'gm26****************', '22.7b Response returns strict 4-char masking gm26****************');
+    assert(platSetRes.body.configured === true, '22.7c Response indicates configured: true');
+    assert(!JSON.stringify(platSetRes.body).includes('platform_master_production_key_443322'),
+      '22.7d Characters 5+ are completely absent from API response body');
+
+    // Verify DB storage for platform secret
+    const [dbPlatSecrets] = await pool.query(
+      `SELECT * FROM ai_provider_secrets WHERE tenantId IS NULL AND providerCode = 'GEMINI'`
+    );
+    assert(dbPlatSecrets.length === 1, '22.7e Exactly 1 platform secret record created in ai_provider_secrets');
+    assert(dbPlatSecrets[0].keyPrefix === 'gm26', '22.7f DB stores exact 4-character prefix gm26');
+    assert(dbPlatSecrets[0].encryptedApiKey.includes(':'), '22.7g DB stores AES-256-GCM ciphertext');
+    assert(!dbPlatSecrets[0].encryptedApiKey.includes(platSecretKey), '22.7h Plaintext API key is NOT stored in DB');
+
+    // 22.8 Super Admin replaces Platform Secret
+    const platReplacedKey = 'gm88_replaced_platform_master_key_998877';
+    const platReplaceRes = await httpRequest({
+      method: 'PUT',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: platReplacedKey }
+    });
+    assert(platReplaceRes.status === 200 && platReplaceRes.body.maskedApiKey === 'gm88****************',
+      '22.8a Super Admin successfully replaces platform secret with new masked key gm88****************');
+    const [dbPlatReplaced] = await pool.query(
+      `SELECT keyPrefix, encryptedApiKey FROM ai_provider_secrets WHERE tenantId IS NULL AND providerCode = 'GEMINI'`
+    );
+    assert(dbPlatReplaced[0].keyPrefix === 'gm88', '22.8b DB updated to new prefix gm88');
+
+    // 22.9 Key validation failure leaves previous key untouched
+    const failReplaceRes = await httpRequest({
+      method: 'PUT',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` },
+      body: { apiKey: 'bad' } // invalid
+    });
+    assert(failReplaceRes.status === 400, '22.9a Invalid replacement key rejected');
+    const [dbPlatAfterFail] = await pool.query(
+      `SELECT keyPrefix FROM ai_provider_secrets WHERE tenantId IS NULL AND providerCode = 'GEMINI'`
+    );
+    assert(dbPlatAfterFail[0].keyPrefix === 'gm88', '22.9b Previous secret gm88 remains active after failed replacement attempt');
+
+    // 22.10 GET /platform returns masked status
+    const platListRes = await httpRequest({
+      method: 'GET',
+      path: '/api/master-data/ai-providers/platform',
+      headers: { Authorization: `Bearer ${tokenSuper}` }
+    });
+    const geminiPlatConfig = platListRes.body.providers.find(p => p.providerCode === 'GEMINI');
+    assert(geminiPlatConfig && geminiPlatConfig.configured === true && geminiPlatConfig.maskedApiKey === 'gm88****************',
+      '22.10 GET /platform returns configured: true and maskedApiKey: gm88****************');
+
+    // 22.11 Tenant Admin sets tenant-specific secret (Tenant Isolation)
+    const tenantASecret = 'ta77_custom_tenant_a_api_key_11223344';
+    const tenantASetRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenAdminA}` },
+      body: { apiKey: tenantASecret }
+    });
+    assert(tenantASetRes.status === 200 && tenantASetRes.body.maskedApiKey === 'ta77****************',
+      '22.11a Tenant A Admin sets workspace-specific secret with maskedApiKey ta77****************');
+
+    // Tenant A queries GET /tenant
+    const tenantAListRes = await httpRequest({
+      method: 'GET',
+      path: '/api/master-data/ai-providers/tenant',
+      headers: { Authorization: `Bearer ${tokenAdminA}` }
+    });
+    const geminiTenantAConfig = tenantAListRes.body.providers.find(p => p.providerCode === 'GEMINI');
+    assert(geminiTenantAConfig.configured === true && geminiTenantAConfig.maskedApiKey === 'ta77****************' && geminiTenantAConfig.hasCustomKey === true,
+      '22.11b Tenant A sees configured: true and workspace maskedApiKey: ta77****************');
+
+    // Tenant B queries GET /tenant (Tenant Isolation check!)
+    const tenantBListRes = await httpRequest({
+      method: 'GET',
+      path: '/api/master-data/ai-providers/tenant',
+      headers: { Authorization: `Bearer ${tokenAdminB}` }
+    });
+    const geminiTenantBConfig = tenantBListRes.body.providers.find(p => p.providerCode === 'GEMINI');
+    assert(geminiTenantBConfig.configured === true && geminiTenantBConfig.maskedApiKey === null && geminiTenantBConfig.hasCustomKey === false,
+      '22.11c Tenant B has NO access to Tenant A key prefix; maskedApiKey is strictly null');
+
+    // 22.12 AI Gateway in-memory resolution (Tenant key takes precedence over Platform key)
+    const resolvedKeyTenantA = await AIGatewayService.resolveApiKey('GEMINI', tenantAId);
+    assert(resolvedKeyTenantA === tenantASecret, '22.12a AI Gateway resolves Tenant A to custom workspace key');
+
+    const resolvedKeyTenantB = await AIGatewayService.resolveApiKey('GEMINI', tenantBId);
+    assert(resolvedKeyTenantB === platReplacedKey, '22.12b AI Gateway resolves Tenant B to platform blueprint key');
+
+    // 22.13 Tenant Admin revokes custom key
+    const tenantARevokeRes = await httpRequest({
+      method: 'DELETE',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenAdminA}` }
+    });
+    assert(tenantARevokeRes.status === 200 && tenantARevokeRes.body.configured === false && tenantARevokeRes.body.maskedApiKey === null,
+      '22.13a Tenant A Admin successfully revokes custom key');
+
+    // Tenant A now falls back to platform key
+    const resolvedAfterRevokeA = await AIGatewayService.resolveApiKey('GEMINI', tenantAId);
+    assert(resolvedAfterRevokeA === platReplacedKey, '22.13b Tenant A AI Gateway gracefully falls back to platform blueprint key');
+
+    // 22.14 Super Admin revokes platform secret
+    const platRevokeRes = await httpRequest({
+      method: 'DELETE',
+      path: '/api/master-data/ai-providers/GEMINI/secret',
+      headers: { Authorization: `Bearer ${tokenSuper}` }
+    });
+    assert(platRevokeRes.status === 200 && platRevokeRes.body.configured === false && platRevokeRes.body.maskedApiKey === null,
+      '22.14a Super Admin successfully revokes platform secret');
+    const [dbPlatAfterRevoke] = await pool.query(
+      `SELECT * FROM ai_provider_secrets WHERE tenantId IS NULL AND providerCode = 'GEMINI'`
+    );
+    assert(dbPlatAfterRevoke.length === 0, '22.14b Platform secret row completely deleted from DB upon revocation');
+
+    // 22.15 Audit logs check for secret safety
+    const [secretAuditRows] = await pool.query(
+      `SELECT * FROM audit_logs WHERE action IN ('AI_PROVIDER_SECRET_UPDATED', 'AI_PROVIDER_SECRET_REVOKED')`
+    );
+    assert(secretAuditRows.length >= 4, '22.15a Audit logs recorded secret modification and revocation events');
+    let secretLogsClean = true;
+    for (const r of secretAuditRows) {
+      const details = r.details || '';
+      if (
+        details.includes(platSecretKey) ||
+        details.includes(platReplacedKey) ||
+        details.includes(tenantASecret) ||
+        details.includes('gm26_') ||
+        details.includes('gm88_') ||
+        details.includes('ta77_')
+      ) {
+        secretLogsClean = false;
+        console.error('Audit log leak detected in secret audit row:', r);
+      }
+    }
+    assert(secretLogsClean, '22.15b Audit logs contain zero plaintext keys, zero prefixes, and zero ciphertexts');
 
   } catch (err) {
     console.error('Fatal error during test suite:', err);

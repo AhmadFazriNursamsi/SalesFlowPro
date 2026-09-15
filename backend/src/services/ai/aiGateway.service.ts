@@ -1,5 +1,6 @@
 import { pool } from '../../db';
 import { getProviderApiKey, hasProviderApiKey } from '../../env';
+import { decryptAiSecret } from '../../utils/aiEncryption';
 import {
   AIProviderAdapter,
   AIProviderConfigRow,
@@ -32,6 +33,61 @@ export class AIGatewayService {
       ['OPENAI', new OpenAIAdapter()],
       ['ANTHROPIC', new AnthropicAdapter()]
     ]);
+  }
+
+  /**
+   * Resolves the API key in memory for provider execution.
+   * Priority:
+   * 1. Decrypted secret from ai_provider_secrets for tenantId.
+   * 2. Decrypted secret from ai_provider_secrets for platform (tenantId IS NULL).
+   * 3. Server environment variable fallback (getProviderApiKey).
+   *
+   * If not configured, throws PROVIDER_NOT_CONFIGURED.
+   */
+  public static async resolveApiKey(providerCode: string, tenantId?: string | null): Promise<string> {
+    const code = providerCode.toUpperCase().trim();
+
+    // 1. Tenant secret from database
+    if (tenantId) {
+      try {
+        const [tRows]: any = await pool.query(
+          `SELECT encryptedApiKey FROM ai_provider_secrets WHERE tenantId = ? AND providerCode = ? LIMIT 1`,
+          [tenantId, code]
+        );
+        if (tRows.length > 0 && tRows[0].encryptedApiKey) {
+          const decrypted = decryptAiSecret(tRows[0].encryptedApiKey);
+          if (decrypted && decrypted.trim().length > 0) {
+            return decrypted.trim();
+          }
+        }
+      } catch (err: any) {
+        console.error('[AI Gateway] Error querying tenant AI secret:', err.message);
+      }
+    }
+
+    // 2. Platform secret from database (tenantId IS NULL)
+    try {
+      const [pRows]: any = await pool.query(
+        `SELECT encryptedApiKey FROM ai_provider_secrets WHERE tenantId IS NULL AND providerCode = ? LIMIT 1`,
+        [code]
+      );
+      if (pRows.length > 0 && pRows[0].encryptedApiKey) {
+        const decrypted = decryptAiSecret(pRows[0].encryptedApiKey);
+        if (decrypted && decrypted.trim().length > 0) {
+          return decrypted.trim();
+        }
+      }
+    } catch (err: any) {
+      console.error('[AI Gateway] Error querying platform AI secret:', err.message);
+    }
+
+    // 3. Environment variable fallback
+    const envKey = getProviderApiKey(code);
+    if (envKey && envKey.trim().length > 0 && !envKey.includes('your_') && !envKey.includes('_key_here')) {
+      return envKey.trim();
+    }
+
+    throw new Error('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.');
   }
 
   /**
@@ -113,11 +169,8 @@ export class AIGatewayService {
       throw new Error(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`);
     }
 
-    // Verify API Key in server environment (strictly redacted if missing)
-    const apiKey = getProviderApiKey(providerCode);
-    if (!apiKey) {
-      throw new Error(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`);
-    }
+    // Verify API Key in database secrets or server environment (strictly decrypted in memory)
+    const apiKey = await this.resolveApiKey(providerCode, context.tenantId);
 
     // Parse parameters
     let params: any = {};

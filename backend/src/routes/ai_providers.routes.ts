@@ -1,8 +1,28 @@
 import { Router } from 'express';
 import { pool } from '../db';
 import { logAudit } from '../utils/audit';
+import { hasProviderApiKey, getProviderApiKey } from '../env';
+import { encryptAiSecret, decryptAiSecret, generateMaskedApiKey } from '../utils/aiEncryption';
 
 export const aiProvidersRoutes = Router();
+
+// Rate limiter for secret rotation and revocation (max 10 requests per minute per actor)
+const secretRateLimits = new Map<string, { count: number; resetAt: number }>();
+function checkSecretRateLimit(identifier: string): boolean {
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxAttempts = 10;
+  const entry = secretRateLimits.get(identifier);
+  if (!entry || now > entry.resetAt) {
+    secretRateLimits.set(identifier, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxAttempts) {
+    return false;
+  }
+  entry.count++;
+  return true;
+}
 
 // Recursively checks for forbidden secret keys (case-insensitive, underscore/dash agnostic)
 export function hasForbiddenSecretFields(obj: any): boolean {
@@ -31,8 +51,51 @@ export function hasForbiddenSecretFields(obj: any): boolean {
   return false;
 }
 
-// Middleware: immediately reject any request payload containing secret fields
+// Middleware: immediately reject any request payload containing secret fields,
+// except dedicated /:providerCode/secret endpoint which strictly accepts { apiKey: string } only.
 aiProvidersRoutes.use((req: any, res: any, next: any) => {
+  const isSecretRoute = req.path.endsWith('/secret') || req.path.includes('/secret');
+  if (isSecretRoute) {
+    if (hasForbiddenSecretFields(req.query)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Query parameter mengandung field rahasia terlarang.',
+        code: 'FORBIDDEN_SECRET_FIELD_IN_QUERY'
+      });
+    }
+    if (['POST', 'PUT'].includes(req.method)) {
+      if (!req.body || typeof req.body !== 'object') {
+        return res.status(400).json({
+          success: false,
+          error: 'Body JSON wajib dikirimkan dengan format { apiKey: string }.',
+          code: 'INVALID_PAYLOAD'
+        });
+      }
+      // Check for forbidden secret fields other than apiKey / api_key
+      for (const [key, val] of Object.entries(req.body)) {
+        const normalizedKey = key.toLowerCase().replace(/[-_\s]/g, '');
+        if (normalizedKey !== 'apikey') {
+          if (
+            normalizedKey.includes('secret') ||
+            normalizedKey.includes('token') ||
+            normalizedKey.includes('credential') ||
+            normalizedKey.includes('password') ||
+            normalizedKey.includes('privatekey') ||
+            normalizedKey === 'key' ||
+            normalizedKey === 'auth'
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: `Field rahasia terlarang '${key}' tidak diizinkan. Hanya field 'apiKey' yang diperbolehkan.`,
+              code: 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD'
+            });
+          }
+        }
+      }
+    }
+    return next();
+  }
+
   if (hasForbiddenSecretFields(req.body) || hasForbiddenSecretFields(req.query)) {
     return res.status(400).json({
       success: false,
@@ -89,13 +152,41 @@ aiProvidersRoutes.get('/platform', async (req: any, res: any) => {
        ORDER BY sortOrder ASC, id ASC`
     );
 
-    const formatted = rows.map((r: any) => ({
-      ...r,
-      enabled: Boolean(r.enabled),
-      isDefault: Boolean(r.isDefault),
-      capabilities: typeof r.capabilities === 'string' ? JSON.parse(r.capabilities) : (r.capabilities || {}),
-      parameters: typeof r.parameters === 'string' ? JSON.parse(r.parameters) : (r.parameters || {})
-    }));
+    // Query platform secrets
+    const [secretRows]: any = await pool.query(
+      `SELECT providerCode, keyPrefix FROM ai_provider_secrets WHERE tenantId IS NULL`
+    );
+    const secretMap = new Map<string, string>();
+    for (const s of secretRows) {
+      secretMap.set(s.providerCode, s.keyPrefix);
+    }
+
+    const formatted = rows.map((r: any) => {
+      const dbPrefix = secretMap.get(r.providerCode);
+      let isConfigured = false;
+      let maskedKey: string | null = null;
+
+      if (dbPrefix) {
+        isConfigured = true;
+        maskedKey = generateMaskedApiKey(dbPrefix);
+      } else if (hasProviderApiKey(r.providerCode)) {
+        const envKey = getProviderApiKey(r.providerCode);
+        if (envKey && envKey.trim().length >= 4) {
+          isConfigured = true;
+          maskedKey = generateMaskedApiKey(envKey.trim().slice(0, 4));
+        }
+      }
+
+      return {
+        ...r,
+        enabled: Boolean(r.enabled),
+        isDefault: Boolean(r.isDefault),
+        configured: isConfigured,
+        maskedApiKey: maskedKey,
+        capabilities: typeof r.capabilities === 'string' ? JSON.parse(r.capabilities) : (r.capabilities || {}),
+        parameters: typeof r.parameters === 'string' ? JSON.parse(r.parameters) : (r.parameters || {})
+      };
+    });
 
     res.json({ success: true, providers: formatted });
   } catch (err: any) {
@@ -329,14 +420,51 @@ aiProvidersRoutes.get('/tenant', async (req: any, res: any) => {
       tenantConfigMap.set(tr.providerCode, tr);
     }
 
+    // 3. Get tenant-specific secret keys
+    const [tSecrets]: any = await pool.query(
+      `SELECT providerCode, keyPrefix FROM ai_provider_secrets WHERE tenantId = ?`,
+      [tenantId]
+    );
+    const tenantSecretMap = new Map<string, string>();
+    for (const ts of tSecrets) {
+      tenantSecretMap.set(ts.providerCode, ts.keyPrefix);
+    }
+
+    // 4. Get platform-level secret keys
+    const [pSecrets]: any = await pool.query(
+      `SELECT providerCode, keyPrefix FROM ai_provider_secrets WHERE tenantId IS NULL`
+    );
+    const platformSecretMap = new Map<string, string>();
+    for (const ps of pSecrets) {
+      platformSecretMap.set(ps.providerCode, ps.keyPrefix);
+    }
+
     const available = platRows.map((pr: any) => {
       const tc = tenantConfigMap.get(pr.providerCode);
       const isSelected = tc ? Boolean(tc.tenantDefault && tc.tenantEnabled) : Boolean(pr.platformDefault);
+      const tPrefix = tenantSecretMap.get(pr.providerCode);
+
+      let isConfigured = false;
+      let maskedKey: string | null = null;
+
+      if (tPrefix) {
+        // Tenant has their own custom key
+        isConfigured = true;
+        maskedKey = generateMaskedApiKey(tPrefix);
+      } else if (platformSecretMap.has(pr.providerCode) || hasProviderApiKey(pr.providerCode)) {
+        // Platform blueprint key is active and ready for this tenant to use
+        isConfigured = true;
+        maskedKey = null; // Strictly do not expose platform key prefix across tenants
+      }
+
       return {
         providerCode: pr.providerCode,
         displayName: pr.displayName,
         modelName: pr.modelName,
         isDefault: isSelected,
+        configured: isConfigured,
+        maskedApiKey: maskedKey,
+        hasCustomKey: Boolean(tPrefix),
         capabilities: typeof pr.capabilities === 'string' ? JSON.parse(pr.capabilities) : (pr.capabilities || {})
       };
     });
@@ -449,3 +577,199 @@ const handleSelectTenantProvider = async (req: any, res: any) => {
 
 aiProvidersRoutes.put('/tenant/select', handleSelectTenantProvider);
 aiProvidersRoutes.put('/tenant', handleSelectTenantProvider);
+
+// ---------------------------------------------------------------------------
+// 6. SECRET MANAGEMENT: Set, Replace, and Revoke API Keys (AES-256-GCM)
+// ---------------------------------------------------------------------------
+
+const handleSetOrReplaceSecret = async (req: any, res: any) => {
+  const actorRole = req.userRoleCode || req.userRole;
+  const isSuperAdmin = actorRole === 'SUPER_ADMIN';
+  const isTenantAdmin = actorRole === 'TENANT_ADMIN';
+
+  if (!isSuperAdmin && !isTenantAdmin) {
+    return res.status(403).json({ error: 'Access denied. Super Admin or Tenant Admin required.' });
+  }
+
+  const { providerCode } = req.params;
+  const normalizedCode = String(providerCode || '').toUpperCase().trim();
+  if (!['GEMINI', 'OPENAI', 'ANTHROPIC'].includes(normalizedCode)) {
+    return res.status(400).json({ error: 'Unsupported providerCode. Allowed: GEMINI, OPENAI, ANTHROPIC.' });
+  }
+
+  const targetTenantId = isSuperAdmin ? null : req.userTenantId;
+  const scopeKey = targetTenantId || '__PLATFORM__';
+  const scopeLabel = isSuperAdmin ? 'Platform Blueprint' : `Tenant ${targetTenantId}`;
+
+  if (!isSuperAdmin && !targetTenantId) {
+    return res.status(400).json({ error: 'Tenant context required' });
+  }
+
+  // Tolak provider disabled
+  const [provCheck]: any = await pool.query(
+    `SELECT enabled FROM ai_provider_configs WHERE tenantId IS NULL AND providerCode = ?`,
+    [normalizedCode]
+  );
+  if (provCheck.length === 0 || !provCheck[0].enabled) {
+    return res.status(400).json({
+      error: `Provider ${normalizedCode} sedang dinonaktifkan oleh kebijakan platform.`,
+      code: 'PROVIDER_DISABLED'
+    });
+  }
+
+  // Rate limit check
+  const rateLimitKey = `${req.userId || req.ip}:${normalizedCode}:secret`;
+  if (!checkSecretRateLimit(rateLimitKey)) {
+    return res.status(429).json({
+      error: 'Terlalu banyak permintaan perubahan API key. Silakan tunggu 1 menit.',
+      code: 'RATE_LIMIT_EXCEEDED'
+    });
+  }
+
+  const rawKey = req.body?.apiKey || req.body?.api_key;
+  if (!rawKey || typeof rawKey !== 'string' || rawKey.trim().length < 4) {
+    return res.status(400).json({
+      error: 'API key wajib berupa string minimal 4 karakter.',
+      code: 'INVALID_API_KEY'
+    });
+  }
+
+  const cleanKey = rawKey.trim();
+
+  // Encrypt with AES-256-GCM
+  let encryptedPayload: { ciphertext: string; prefix: string };
+  try {
+    encryptedPayload = encryptAiSecret(cleanKey);
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Gagal mengenkripsi API key.' });
+  }
+
+  const secretId = `AIP-SEC-${scopeKey.substring(0, 12)}-${normalizedCode}-${Date.now()}`;
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+
+    await connection.query(
+      `INSERT INTO ai_provider_secrets (
+        id, tenantId, providerCode, encryptedApiKey, keyPrefix, updatedBy, createdAt, updatedAt
+      ) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())
+      ON DUPLICATE KEY UPDATE
+        encryptedApiKey = VALUES(encryptedApiKey),
+        keyPrefix = VALUES(keyPrefix),
+        updatedBy = VALUES(updatedBy),
+        updatedAt = NOW()`,
+      [
+        secretId,
+        targetTenantId,
+        normalizedCode,
+        encryptedPayload.ciphertext,
+        encryptedPayload.prefix,
+        req.userId || null
+      ]
+    );
+
+    await connection.commit();
+
+    await logAudit(
+      targetTenantId,
+      req.userId,
+      'AI_PROVIDER_SECRET_UPDATED',
+      'AIProviderSecret',
+      normalizedCode,
+      `${actorRole} configured/replaced API key for ${normalizedCode} (${scopeLabel})`,
+      req.ip,
+      req.get('User-Agent'),
+      targetTenantId ? 'TENANT' : 'SYSTEM'
+    );
+
+    return res.json({
+      success: true,
+      message: `API key untuk ${normalizedCode} berhasil disimpan.`,
+      providerCode: normalizedCode,
+      configured: true,
+      maskedApiKey: generateMaskedApiKey(encryptedPayload.prefix)
+    });
+  } catch (err: any) {
+    await connection.rollback();
+    console.error('Error saving AI provider secret:', err.message);
+    return res.status(500).json({ error: 'Gagal menyimpan secret provider AI.' });
+  } finally {
+    connection.release();
+  }
+};
+
+const handleRevokeSecret = async (req: any, res: any) => {
+  const actorRole = req.userRoleCode || req.userRole;
+  const isSuperAdmin = actorRole === 'SUPER_ADMIN';
+  const isTenantAdmin = actorRole === 'TENANT_ADMIN';
+
+  if (!isSuperAdmin && !isTenantAdmin) {
+    return res.status(403).json({ error: 'Access denied. Super Admin or Tenant Admin required.' });
+  }
+
+  const { providerCode } = req.params;
+  const normalizedCode = String(providerCode || '').toUpperCase().trim();
+  if (!['GEMINI', 'OPENAI', 'ANTHROPIC'].includes(normalizedCode)) {
+    return res.status(400).json({ error: 'Unsupported providerCode. Allowed: GEMINI, OPENAI, ANTHROPIC.' });
+  }
+
+  const targetTenantId = isSuperAdmin ? null : req.userTenantId;
+  const scopeKey = targetTenantId || '__PLATFORM__';
+  const scopeLabel = isSuperAdmin ? 'Platform Blueprint' : `Tenant ${targetTenantId}`;
+
+  if (!isSuperAdmin && !targetTenantId) {
+    return res.status(400).json({ error: 'Tenant context required' });
+  }
+
+  // Rate limit
+  const rateLimitKey = `${req.userId || req.ip}:${normalizedCode}:revoke`;
+  if (!checkSecretRateLimit(rateLimitKey)) {
+    return res.status(429).json({
+      error: 'Terlalu banyak permintaan pencabutan API key. Silakan tunggu 1 menit.',
+      code: 'RATE_LIMIT_EXCEEDED'
+    });
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+
+    await connection.query(
+      `DELETE FROM ai_provider_secrets WHERE scopeKey = ? AND providerCode = ?`,
+      [scopeKey, normalizedCode]
+    );
+
+    await connection.commit();
+
+    await logAudit(
+      targetTenantId,
+      req.userId,
+      'AI_PROVIDER_SECRET_REVOKED',
+      'AIProviderSecret',
+      normalizedCode,
+      `${actorRole} revoked API key for ${normalizedCode} (${scopeLabel})`,
+      req.ip,
+      req.get('User-Agent'),
+      targetTenantId ? 'TENANT' : 'SYSTEM'
+    );
+
+    return res.json({
+      success: true,
+      message: `API key untuk ${normalizedCode} berhasil dicabut.`,
+      providerCode: normalizedCode,
+      configured: false,
+      maskedApiKey: null
+    });
+  } catch (err: any) {
+    await connection.rollback();
+    console.error('Error revoking AI provider secret:', err.message);
+    return res.status(500).json({ error: 'Gagal mencabut secret provider AI.' });
+  } finally {
+    connection.release();
+  }
+};
+
+aiProvidersRoutes.post('/:providerCode/secret', handleSetOrReplaceSecret);
+aiProvidersRoutes.put('/:providerCode/secret', handleSetOrReplaceSecret);
+aiProvidersRoutes.delete('/:providerCode/secret', handleRevokeSecret);

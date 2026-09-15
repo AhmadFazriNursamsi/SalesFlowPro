@@ -33,7 +33,7 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Form State (for Super Admin editing)
+  // Form State (for Super Admin editing provider config)
   const [displayName, setDisplayName] = useState('');
   const [modelName, setModelName] = useState('');
   const [endpoint, setEndpoint] = useState('');
@@ -45,6 +45,21 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
   const [capVision, setCapVision] = useState(true);
   const [capTools, setCapTools] = useState(true);
   const [capStreaming, setCapStreaming] = useState(true);
+
+  // Secret Management Modal State
+  const [showSecretModal, setShowSecretModal] = useState(false);
+  const [secretProviderCode, setSecretProviderCode] = useState<string | null>(null);
+  const [secretProviderName, setSecretProviderName] = useState<string>('');
+  const [secretIsConfigured, setSecretIsConfigured] = useState<boolean>(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showApiKeyText, setShowApiKeyText] = useState(false);
+  const [secretSubmitting, setSecretSubmitting] = useState(false);
+
+  // Revoke Confirm Modal State
+  const [showRevokeModal, setShowRevokeModal] = useState(false);
+  const [revokeProviderCode, setRevokeProviderCode] = useState<string | null>(null);
+  const [revokeProviderName, setRevokeProviderName] = useState<string>('');
+  const [revokeSubmitting, setRevokeSubmitting] = useState(false);
 
   const loadData = async () => {
     setIsLoading(true);
@@ -144,6 +159,63 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
     }
   };
 
+  const openSecretModal = (code: string, name: string, isConfigured: boolean) => {
+    setSecretProviderCode(code);
+    setSecretProviderName(name);
+    setSecretIsConfigured(isConfigured);
+    setApiKeyInput(''); // NEVER prefill with old key
+    setShowApiKeyText(false);
+    setShowSecretModal(true);
+  };
+
+  const handleSaveSecret = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!secretProviderCode || !apiKeyInput.trim()) return;
+
+    if (apiKeyInput.trim().length < 4) {
+      setError('API key harus memiliki minimal 4 karakter.');
+      return;
+    }
+
+    setSecretSubmitting(true);
+    setError(null);
+    try {
+      const res = await aiProvidersApi.saveProviderSecret(secretProviderCode, apiKeyInput.trim());
+      setShowSecretModal(false);
+      setApiKeyInput('');
+      setSuccessMsg(res.message || `API key untuk ${secretProviderCode} berhasil disimpan.`);
+      await loadData();
+    } catch (err: any) {
+      setError(err.message || 'Gagal menyimpan API key.');
+    } finally {
+      setSecretSubmitting(false);
+    }
+  };
+
+  const openRevokeModal = (code: string, name: string) => {
+    setRevokeProviderCode(code);
+    setRevokeProviderName(name);
+    setShowRevokeModal(true);
+  };
+
+  const handleRevokeSecret = async () => {
+    if (!revokeProviderCode) return;
+
+    setRevokeSubmitting(true);
+    setError(null);
+    try {
+      const res = await aiProvidersApi.revokeProviderSecret(revokeProviderCode);
+      setShowRevokeModal(false);
+      setRevokeProviderCode(null);
+      setSuccessMsg(res.message || `API key untuk ${revokeProviderCode} berhasil dicabut.`);
+      await loadData();
+    } catch (err: any) {
+      setError(err.message || 'Gagal mencabut API key.');
+    } finally {
+      setRevokeSubmitting(false);
+    }
+  };
+
   return (
     <div className={embedded ? 'space-y-6' : 'p-8 max-w-7xl mx-auto space-y-6'}>
       {/* Header */}
@@ -160,8 +232,8 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                 </h1>
                 <p className="text-sm text-slate-500 mt-1">
                   {resolvedMode === 'platform' 
-                    ? 'Konfigurasi provider AI, model, dan parameter sales assistant untuk seluruh platform.' 
-                    : 'Pilih provider AI dan model default untuk assistant sales workspace Anda.'
+                    ? 'Konfigurasi provider AI, enkripsi API key, model, dan parameter runtime platform.' 
+                    : 'Pilih provider AI default dan konfigurasi API key khusus untuk workspace Anda.'
                   }
                 </p>
               </div>
@@ -180,17 +252,17 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
         </div>
       )}
 
-      {/* Security Banner: Explicit Zero-Secret Architecture */}
+      {/* Security Banner: Explicit Zero-Secret & AES-256-GCM Architecture */}
       <div className="bg-slate-50 p-4.5 rounded-xl border border-slate-200 flex items-start gap-3.5">
         <div className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center flex-shrink-0 mt-0.5">
           <span className="material-symbols-outlined text-[20px]">shield_lock</span>
         </div>
         <div className="text-sm text-slate-700 flex-1">
           <div className="font-semibold text-slate-900 mb-0.5">
-            Garansi Keamanan Kredensial (Secure by Design)
+            Garansi Keamanan Kredensial (Secure by Design & AES-256-GCM)
           </div>
           <p className="leading-relaxed">
-            Sesuai rancangan keamanan, API Key provider AI (<code className="font-mono text-xs bg-slate-200 px-1.5 py-0.5 rounded">GEMINI_API_KEY</code>, <code className="font-mono text-xs bg-slate-200 px-1.5 py-0.5 rounded">OPENAI_API_KEY</code>, dan <code className="font-mono text-xs bg-slate-200 px-1.5 py-0.5 rounded">ANTHROPIC_API_KEY</code>) <strong>hanya disimpan pada environment server backend</strong>. Master Data hanya mengelola metadata provider, model, dan parameter runtime. Tidak ada API key yang disimpan di database atau ditransmisikan ke frontend.
+            API key yang disimpan dienkripsi secara aman menggunakan authenticated encryption <strong>AES-256-GCM</strong> dengan server secret key (<code className="font-mono text-xs bg-slate-200 px-1.5 py-0.5 rounded">AI_SECRET_ENCRYPTION_KEY</code>). Plaintext API key tidak pernah disimpan di database atau dikirim ke frontend. Sistem hanya menampilkan 4 karakter pertama diikuti masking (<code className="font-mono text-xs bg-slate-200 px-1.5 py-0.5 rounded">xxxx****************</code>) sebagai konfirmasi.
           </p>
         </div>
       </div>
@@ -254,7 +326,7 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                     <div className="flex items-center gap-1.5">
                       {prov.isDefault && (
                         <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                          Platform Default
+                          Default
                         </span>
                       )}
                       <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-full ${prov.enabled ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
@@ -270,10 +342,32 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="text-slate-500">Endpoint:</span>
-                      <span className="text-xs font-mono text-slate-600 truncate max-w-[190px]" title={prov.endpoint || 'Default SDK'}>
+                      <span className="text-xs font-mono text-slate-600 truncate max-w-[180px]" title={prov.endpoint || 'Default SDK'}>
                         {prov.endpoint || '(Default SDK)'}
                       </span>
                     </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">API Key Status:</span>
+                      {prov.configured ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          <span className="material-symbols-outlined text-[13px]">shield_check</span>
+                          Configured
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                          <span className="material-symbols-outlined text-[13px]">key_off</span>
+                          Not Configured
+                        </span>
+                      )}
+                    </div>
+                    {prov.configured && prov.maskedApiKey && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">Masked Key:</span>
+                        <code className="font-mono text-xs font-semibold bg-slate-100 text-slate-800 px-2 py-0.5 rounded border border-slate-200">
+                          {prov.maskedApiKey}
+                        </code>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <span className="text-slate-500">Temperature:</span>
                       <span className="font-medium text-slate-800">{prov.parameters?.temperature ?? 0.7}</span>
@@ -297,12 +391,42 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-center justify-end">
+                <div className="mt-4 flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                  <div className="flex items-center gap-1.5">
+                    {prov.configured ? (
+                      <>
+                        <button
+                          onClick={() => openSecretModal(prov.providerCode, prov.displayName, true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 transition"
+                          title="Ganti API Key dengan yang baru"
+                        >
+                          <span className="material-symbols-outlined text-[15px]">key</span>
+                          Ganti Key
+                        </button>
+                        <button
+                          onClick={() => openRevokeModal(prov.providerCode, prov.displayName)}
+                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 transition"
+                          title="Cabut API Key ini"
+                        >
+                          <span className="material-symbols-outlined text-[15px]">delete_sweep</span>
+                          Revoke
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => openSecretModal(prov.providerCode, prov.displayName, false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 transition"
+                      >
+                        <span className="material-symbols-outlined text-[15px]">add_moderator</span>
+                        Set API Key
+                      </button>
+                    )}
+                  </div>
                   <button
                     onClick={() => openEditModal(prov)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-medium text-indigo-600 bg-indigo-50 hover:bg-indigo-100 transition"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-indigo-600 bg-indigo-50 hover:bg-indigo-100 transition"
                   >
-                    <span className="material-symbols-outlined text-[16px]">edit</span>
+                    <span className="material-symbols-outlined text-[15px]">edit</span>
                     Konfigurasi
                   </button>
                 </div>
@@ -360,6 +484,33 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                       <span className="text-slate-500">Model Default:</span>
                       <span className="font-mono font-medium text-slate-800">{topt.modelName}</span>
                     </div>
+                    <div className="flex justify-between items-center">
+                      <span className="text-slate-500">Status API Key:</span>
+                      {topt.configured ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          <span className="material-symbols-outlined text-[13px]">shield_check</span>
+                          Configured
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                          <span className="material-symbols-outlined text-[13px]">key_off</span>
+                          Not Configured
+                        </span>
+                      )}
+                    </div>
+                    {topt.hasCustomKey && topt.maskedApiKey ? (
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-500">Workspace Key:</span>
+                        <code className="font-mono text-xs font-semibold bg-slate-100 text-slate-800 px-2 py-0.5 rounded border border-slate-200">
+                          {topt.maskedApiKey}
+                        </code>
+                      </div>
+                    ) : topt.configured ? (
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-500">Sumber Kunci:</span>
+                        <span className="text-xs text-indigo-600 font-medium bg-indigo-50 px-2 py-0.5 rounded">Platform Default</span>
+                      </div>
+                    ) : null}
                     <div className="flex justify-between">
                       <span className="text-slate-500">Kapabilitas:</span>
                       <span className="text-xs font-medium text-indigo-600">Vision, CRM Tools, Stream</span>
@@ -373,7 +524,26 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-slate-100">
+                <div className="mt-4 pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      onClick={() => openSecretModal(topt.providerCode, topt.displayName, Boolean(topt.hasCustomKey))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 transition"
+                    >
+                      <span className="material-symbols-outlined text-[14px]">key</span>
+                      {topt.hasCustomKey ? 'Ganti Workspace Key' : 'Set Workspace Key'}
+                    </button>
+                    {topt.hasCustomKey && (
+                      <button
+                        onClick={() => openRevokeModal(topt.providerCode, topt.displayName)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 transition"
+                        title="Hapus custom key workspace dan gunakan default platform"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">delete_sweep</span>
+                        Revoke
+                      </button>
+                    )}
+                  </div>
                   <button
                     onClick={() => handleSelectTenantProvider(topt.providerCode)}
                     disabled={topt.isDefault || savingId === topt.providerCode}
@@ -528,6 +698,157 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Set / Replace API Key Modal */}
+      {showSecretModal && secretProviderCode && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl border border-slate-200 w-[500px] max-w-full shadow-2xl">
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[20px]">key</span>
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">
+                    {secretIsConfigured ? 'Ganti API Key' : 'Konfigurasi API Key'} {secretProviderName}
+                  </h3>
+                  <p className="text-xs text-slate-500">{secretProviderCode} — AES-256-GCM Encrypted</p>
+                </div>
+              </div>
+              <button
+                onClick={() => { setShowSecretModal(false); setApiKeyInput(''); }}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-md"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSecret} className="p-5 space-y-4">
+              <div className="bg-slate-50 p-3.5 rounded-lg border border-slate-200 text-xs text-slate-600 space-y-1.5">
+                <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-indigo-600 text-[16px]">lock</span>
+                  Enkripsi Sekali Arah (One-Way Visibility)
+                </div>
+                <p className="leading-relaxed">
+                  Kunci API akan dienkripsi dengan <strong>AES-256-GCM</strong>. Setelah disimpan, hanya <strong>4 karakter pertama</strong> yang akan terlihat sebagai verifikasi (<code className="font-mono bg-slate-200 px-1 py-0.5 rounded">xxxx****************</code>). Nilai asli kunci tidak dapat dibaca kembali oleh siapa pun.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  {secretIsConfigured ? 'Masukkan API Key Baru' : 'Masukkan API Key'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showApiKeyText ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    placeholder="Contoh: sk-... atau AIza..."
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2.5 rounded-lg border border-slate-200 text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKeyText(!showApiKeyText)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                    title={showApiKeyText ? 'Sembunyikan karakter' : 'Tampilkan karakter yang sedang diketik'}
+                  >
+                    <span className="material-symbols-outlined text-[18px]">
+                      {showApiKeyText ? 'visibility_off' : 'visibility'}
+                    </span>
+                  </button>
+                </div>
+                <span className="text-[11px] text-slate-500 mt-1 block">
+                  Panjang minimal 4 karakter. Nilai tidak akan pernah disimpan di browser.
+                </span>
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => { setShowSecretModal(false); setApiKeyInput(''); }}
+                  className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={secretSubmitting || apiKeyInput.trim().length < 4}
+                  className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 flex items-center gap-2"
+                >
+                  {secretSubmitting ? (
+                    <span className="material-symbols-outlined animate-spin text-[16px]">progress_activity</span>
+                  ) : (
+                    <span className="material-symbols-outlined text-[16px]">lock</span>
+                  )}
+                  Simpan & Enkripsi
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Revoke API Key Confirmation Modal */}
+      {showRevokeModal && revokeProviderCode && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl border border-slate-200 w-[440px] max-w-full shadow-2xl">
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[20px]">warning</span>
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">Konfirmasi Cabut API Key</h3>
+                  <p className="text-xs text-slate-500">{revokeProviderName} ({revokeProviderCode})</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowRevokeModal(false)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-md"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5">
+              <p className="text-sm text-slate-700 leading-relaxed">
+                Apakah Anda yakin ingin mencabut API key untuk provider <strong>{revokeProviderName}</strong>?
+              </p>
+              <div className="bg-amber-50 p-3 rounded-lg border border-amber-200 text-xs text-amber-800 flex items-start gap-2">
+                <span className="material-symbols-outlined text-amber-600 text-[16px] mt-0.5">info</span>
+                <span>
+                  Ciphertext API key akan dihapus secara permanen dari database. Layanan AI provider ini tidak akan dapat digunakan hingga API key baru dikonfigurasi.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2.5 p-4 bg-slate-50 rounded-b-xl border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowRevokeModal(false)}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-200/50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleRevokeSecret}
+                disabled={revokeSubmitting}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 flex items-center gap-2"
+              >
+                {revokeSubmitting ? (
+                  <span className="material-symbols-outlined animate-spin text-[16px]">progress_activity</span>
+                ) : (
+                  <span className="material-symbols-outlined text-[16px]">delete_sweep</span>
+                )}
+                Cabut Kunci Sekarang
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -18,6 +18,8 @@ export interface AIProviderConfig {
   endpoint?: string | null;
   enabled: boolean;
   isDefault: boolean;
+  configured?: boolean;
+  maskedApiKey?: string | null;
   sortOrder: number;
   capabilities: {
     vision?: boolean;
@@ -40,6 +42,9 @@ export interface TenantAIProviderOption {
   displayName: string;
   modelName: string;
   isDefault: boolean;
+  configured?: boolean;
+  maskedApiKey?: string | null;
+  hasCustomKey?: boolean;
   capabilities: Record<string, any>;
 }
 
@@ -113,6 +118,33 @@ export const aiProvidersApi = {
     const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || `Failed to select tenant AI provider (HTTP ${res.status})`);
+    }
+    return data;
+  },
+
+  // Super Admin / Tenant Admin: Set or Replace API key (Encrypted AES-256-GCM)
+  saveProviderSecret: async (providerCode: string, apiKey: string): Promise<any> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/${encodeURIComponent(providerCode)}/secret`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ apiKey })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to save API key (HTTP ${res.status})`);
+    }
+    return data;
+  },
+
+  // Super Admin / Tenant Admin: Revoke API key
+  revokeProviderSecret: async (providerCode: string): Promise<any> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/${encodeURIComponent(providerCode)}/secret`, {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to revoke API key (HTTP ${res.status})`);
     }
     return data;
   }
