@@ -133,8 +133,17 @@ export class GeminiAdapter implements AIProviderAdapter {
           );
         }
         if (res.status === 429 || errText.includes('RESOURCE_EXHAUSTED')) {
+          const lower = errText.toLowerCase();
+          const isDailyOrPlanQuota = lower.includes('quota') && (lower.includes('daily') || lower.includes('billing') || lower.includes('plan') || lower.includes('per_day') || lower.includes('exhausted'));
+          if (isDailyOrPlanQuota && !lower.includes('per_minute')) {
+            throw new AIProviderError(
+              'Batas kuota layanan Google Gemini telah habis untuk periode ini (PROVIDER_QUOTA_EXCEEDED). Hubungi administrator sistem.',
+              'PROVIDER_QUOTA_EXCEEDED',
+              429
+            );
+          }
           throw new AIProviderError(
-            'Batas kuota atau rate limit provider Gemini telah terlampaui (HTTP 429). Silakan coba beberapa saat lagi.',
+            'Batas frekuensi permintaan ke provider Gemini terlampaui (PROVIDER_RATE_LIMITED). Silakan tunggu sebentar.',
             'PROVIDER_RATE_LIMITED',
             429
           );

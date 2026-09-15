@@ -48,7 +48,8 @@ export const chatApi = {
     message: string,
     conversationId?: string,
     activeContext?: ActiveContext,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    requestId?: string
   ): Promise<{
     success: boolean;
     reply: string;
@@ -62,6 +63,7 @@ export const chatApi = {
     message?: string;
     code?: string;
     correlationId?: string;
+    retryAfterSeconds?: number;
   }> => {
     // 35-second client timeout hierarchy
     const timeoutMs = 35000;
@@ -80,14 +82,25 @@ export const chatApi = {
     }
 
     try {
+      const headers = getAuthHeaders();
+      if (requestId) {
+        headers['X-Request-Id'] = requestId;
+      }
+
       const res = await fetch(`${API_BASE}/chat/messages`, {
         method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ message, conversationId, activeContext }),
+        headers,
+        body: JSON.stringify({ message, conversationId, activeContext, requestId }),
         signal: internalController.signal
       });
       const data = await res.json().catch(() => ({}));
       const correlationId = res.headers.get('X-Request-Id') || data.correlationId;
+
+      const retryAfterHeader = res.headers.get('Retry-After');
+      const parsedHeaderSec = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined;
+      const retryAfterSeconds = typeof data.retryAfterSeconds === 'number'
+        ? data.retryAfterSeconds
+        : (!isNaN(parsedHeaderSec as number) ? parsedHeaderSec : undefined);
 
       if (!res.ok) {
         return {
@@ -97,13 +110,15 @@ export const chatApi = {
           messageId: '',
           error: data.message || data.error || `HTTP ${res.status}: Gagal memproses pesan AI`,
           message: data.message || data.error || `HTTP ${res.status}: Gagal memproses pesan AI`,
-          code: data.code || (res.status === 504 ? 'PROVIDER_TIMEOUT' : 'CHAT_PROCESSING_FAILED'),
-          correlationId
+          code: data.code || (res.status === 504 ? 'PROVIDER_TIMEOUT' : res.status === 429 ? 'CHAT_RATE_LIMITED' : 'CHAT_PROCESSING_FAILED'),
+          correlationId,
+          retryAfterSeconds
         };
       }
       return {
         ...data,
-        correlationId
+        correlationId,
+        retryAfterSeconds
       };
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'CLIENT_TIMEOUT' || internalController.signal.aborted) {

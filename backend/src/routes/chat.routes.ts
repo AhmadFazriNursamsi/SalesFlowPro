@@ -4,32 +4,28 @@ import { AIGatewayService } from '../services/ai/aiGateway.service';
 import { AIExecutionContext, AIMessage, AIProviderError } from '../services/ai/types';
 import { logAudit } from '../utils/audit';
 import { RequestTracer } from '../utils/requestTracer';
+import { ChatRateLimiter } from '../services/ai/chatRateLimiter';
+import { migrateAiChatRequests } from '../migrations/migrate_ai_chat_requests';
 
 export const chatRoutes = Router();
 
-// In-memory sliding window rate limiter
-const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
-
-function checkRateLimit(key: string, limit: number, windowMs: number): boolean {
-  const now = Date.now();
-  const record = rateLimitMap.get(key);
-  if (!record || now > record.resetAt) {
-    rateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (record.count >= limit) {
-    return false;
-  }
-  record.count++;
-  return true;
-}
+// Ensure idempotency table exists
+migrateAiChatRequests().catch(err => {
+  console.error('[Chat Routes] Error running migrateAiChatRequests:', err.message);
+});
 
 // ---------------------------------------------------------------------------
 // 1. POST /api/chat/messages - Send message to AI Assistant
 // ---------------------------------------------------------------------------
 chatRoutes.post('/messages', async (req: any, res: any) => {
   const tracer = new RequestTracer('req');
-  res.setHeader('X-Request-Id', tracer.correlationId);
+
+  const rawRequestId = req.body?.requestId || req.headers['x-request-id'] || req.headers['x-idempotency-key'];
+  const requestId = typeof rawRequestId === 'string' && rawRequestId.trim().length > 0
+    ? rawRequestId.trim().substring(0, 128)
+    : tracer.correlationId;
+
+  res.setHeader('X-Request-Id', requestId);
 
   let clientClosed = false;
   req.on('close', () => {
@@ -42,7 +38,6 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
   const tenantId = req.userTenantId;
   const userRole = req.userRoleCode || req.userRole || 'SALES_REP';
   const userDataScope = req.userDataScope || 'OWN';
-  const ip = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
 
   if (!userId || !tenantId) {
     res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
@@ -51,22 +46,6 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       code: 'UNAUTHORIZED',
       message: 'Unauthorized: Missing user or tenant context',
       error: 'Unauthorized: Missing user or tenant context',
-      correlationId: tracer.correlationId
-    });
-  }
-
-  // Rate limiting (User: 30 / 5m; Tenant: 100 / 5m; IP: 50 / 5m)
-  const windowMs = 5 * 60 * 1000;
-  if (!checkRateLimit(`user:${userId}`, 30, windowMs) ||
-      !checkRateLimit(`tenant:${tenantId}`, 100, windowMs) ||
-      !checkRateLimit(`ip:${ip}`, 50, windowMs)) {
-    res.setHeader('Retry-After', '300');
-    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
-    return res.status(429).json({
-      success: false,
-      code: 'RATE_LIMIT_EXCEEDED',
-      message: 'Terlalu banyak permintaan chat. Silakan tunggu beberapa menit.',
-      error: 'Terlalu banyak permintaan chat. Silakan tunggu beberapa menit.',
       correlationId: tracer.correlationId
     });
   }
@@ -98,6 +77,108 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
   const connection = await pool.getConnection();
 
   try {
+    tracer.mark('idempotency_lookup');
+
+    // 1. Idempotency check on ai_chat_requests (tenantId, userId, requestId)
+    const [existingReqRows]: any = await connection.query(
+      `SELECT id, status, responsePayload, errorCode, errorMessage, createdAt
+       FROM ai_chat_requests
+       WHERE tenantId = ? AND userId = ? AND requestId = ? FOR UPDATE`,
+      [tenantId, userId, requestId]
+    );
+
+    if (existingReqRows.length > 0) {
+      const existingReq = existingReqRows[0];
+
+      // A. If COMPLETED: return cached replay response immediately (zero LLM token usage, zero rate limit penalty)
+      if (existingReq.status === 'COMPLETED' && existingReq.responsePayload) {
+        connection.release();
+        tracer.mark('idempotent_replay', 'SUCCESS');
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+        let cachedJson: any;
+        try {
+          cachedJson = JSON.parse(existingReq.responsePayload);
+        } catch {
+          cachedJson = { reply: existingReq.responsePayload };
+        }
+        return res.json({
+          ...cachedJson,
+          idempotentReplay: true,
+          correlationId: tracer.correlationId,
+          requestId
+        });
+      }
+
+      // B. If IN_PROGRESS: check if still active or stale (> 60s)
+      if (existingReq.status === 'IN_PROGRESS') {
+        const ageMs = Date.now() - new Date(existingReq.createdAt).getTime();
+        if (ageMs < 60000) {
+          connection.release();
+          tracer.mark('request_in_progress_conflict', 'FAILED');
+          res.setHeader('Retry-After', '5');
+          res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+          return res.status(409).json({
+            success: false,
+            code: 'REQUEST_IN_PROGRESS',
+            message: 'Permintaan chat ini sedang diproses. Harap tunggu sebentar.',
+            error: 'Permintaan chat ini sedang diproses. Harap tunggu sebentar.',
+            retryAfterSeconds: 5,
+            correlationId: tracer.correlationId,
+            requestId
+          });
+        }
+        // Stale IN_PROGRESS (> 60s): allow recovery by resetting to IN_PROGRESS
+        await connection.query(
+          `UPDATE ai_chat_requests SET status = 'IN_PROGRESS', updatedAt = NOW() WHERE id = ?`,
+          [existingReq.id]
+        );
+      } else {
+        // FAILED or TIMEOUT: user explicitly retrying, reset to IN_PROGRESS
+        await connection.query(
+          `UPDATE ai_chat_requests SET status = 'IN_PROGRESS', errorCode = NULL, errorMessage = NULL, updatedAt = NOW() WHERE id = ?`,
+          [existingReq.id]
+        );
+      }
+    } else {
+      // Record new request row
+      await connection.query(
+        `INSERT INTO ai_chat_requests (id, tenantId, userId, requestId, status, createdAt, updatedAt)
+         VALUES (UUID(), ?, ?, ?, 'IN_PROGRESS', NOW(), NOW())`,
+        [tenantId, userId, requestId]
+      );
+    }
+
+    tracer.mark('rate_limit_decision');
+
+    // 2. Proxy-Aware Multi-Tier Rate Limiting (User, Tenant, IP)
+    const rateCheck = ChatRateLimiter.check(tenantId, userId, req);
+    res.setHeader('X-RateLimit-Limit', String(rateCheck.limit));
+    res.setHeader('X-RateLimit-Remaining', String(rateCheck.remaining));
+    res.setHeader('X-RateLimit-Reset', String(rateCheck.resetEpochSeconds));
+
+    if (!rateCheck.allowed) {
+      await connection.query(
+        `UPDATE ai_chat_requests SET status = 'FAILED', errorCode = 'CHAT_RATE_LIMITED', errorMessage = ?, updatedAt = NOW()
+         WHERE tenantId = ? AND userId = ? AND requestId = ?`,
+        [rateCheck.message, tenantId, userId, requestId]
+      );
+      connection.release();
+
+      tracer.mark('rate_limited', 'FAILED');
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+      return res.status(429).json({
+        success: false,
+        code: 'CHAT_RATE_LIMITED',
+        message: rateCheck.message,
+        error: rateCheck.message,
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+        correlationId: tracer.correlationId,
+        requestId
+      });
+    }
+
     let resolvedConvId = conversationId;
 
     // Resolve or create conversation
@@ -116,7 +197,8 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
           code: 'CROSS_TENANT_ACCESS_DENIED',
           message: 'Access denied: Conversation belongs to another user or tenant',
           error: 'Access denied: Conversation belongs to another user or tenant',
-          correlationId: tracer.correlationId
+          correlationId: tracer.correlationId,
+          requestId
         });
       }
     }
@@ -228,10 +310,7 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       ]
     );
 
-    tracer.mark('egress', 'SUCCESS');
-    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
-
-    res.json({
+    const successResponse = {
       success: true,
       conversationId: resolvedConvId,
       messageId: assistantMsgId,
@@ -240,18 +319,41 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       providerCode: gatewayResult.providerCode,
       modelName: gatewayResult.modelName,
       tokensUsed: gatewayResult.tokensUsed,
-      correlationId: tracer.correlationId
-    });
+      correlationId: tracer.correlationId,
+      requestId
+    };
+
+    // Update idempotency record to COMPLETED
+    await connection.query(
+      `UPDATE ai_chat_requests 
+       SET status = 'COMPLETED', conversationId = ?, responsePayload = ?, updatedAt = NOW()
+       WHERE tenantId = ? AND userId = ? AND requestId = ?`,
+      [resolvedConvId, JSON.stringify(successResponse), tenantId, userId, requestId]
+    );
+
+    tracer.mark('egress', 'SUCCESS');
+    res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
+
+    res.json(successResponse);
   } catch (err: any) {
     tracer.mark('error_handler', 'FAILED', { code: err.code || 'CHAT_PROCESSING_FAILED' });
     tracer.logSummary('error');
-    console.error('[Chat API] Error processing chat message:', err.message || err);
+    // Normalize upstream errors without explicit provider code
+    if (!err.code) {
+      const errMsg = String(err.message || '');
+      const errStatus = err.status || err.statusCode;
+      if (errStatus === 429 || errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota exceeded')) {
+        const isQuota = errMsg.toLowerCase().includes('quota') || errMsg.toLowerCase().includes('per day') || errMsg.toLowerCase().includes('credit');
+        err.code = isQuota ? 'PROVIDER_QUOTA_EXCEEDED' : 'PROVIDER_RATE_LIMITED';
+      }
+    }
 
     let statusCode = 500;
     let errCode = err.code || 'CHAT_PROCESSING_FAILED';
     let userMessage = 'Gagal memproses pesan AI. Silakan coba sesaat lagi.';
+    let retryAfterSeconds = 0;
 
-    if (err instanceof AIProviderError || (err.code && String(err.code).startsWith('PROVIDER_')) || err.code === 'CRM_TOOL_TIMEOUT') {
+    if (err instanceof AIProviderError || (err.code && String(err.code).startsWith('PROVIDER_')) || err.code === 'CRM_TOOL_TIMEOUT' || err.code === 'CHAT_RATE_LIMITED') {
       if (err.code === 'PROVIDER_TIMEOUT' || err.code === 'CRM_TOOL_TIMEOUT' || err.code === 'CHAT_REQUEST_TIMEOUT') {
         statusCode = 504;
         errCode = err.code === 'CRM_TOOL_TIMEOUT' ? 'CRM_TOOL_TIMEOUT' : 'PROVIDER_TIMEOUT';
@@ -264,7 +366,16 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
         userMessage = 'Kredensial atau API key provider AI tidak valid.';
       } else if (err.code === 'PROVIDER_RATE_LIMITED') {
         statusCode = 429;
-        userMessage = 'Batas kuota layanan AI telah tercapai. Silakan coba beberapa saat lagi.';
+        retryAfterSeconds = 30;
+        userMessage = 'Batas frekuensi permintaan ke provider AI terlampaui. Silakan tunggu sebentar.';
+      } else if (err.code === 'PROVIDER_QUOTA_EXCEEDED') {
+        statusCode = 429;
+        retryAfterSeconds = 3600;
+        userMessage = 'Batas kuota layanan AI telah habis untuk periode ini. Hubungi administrator sistem.';
+      } else if (err.code === 'CHAT_RATE_LIMITED') {
+        statusCode = 429;
+        retryAfterSeconds = err.retryAfterSeconds || 30;
+        userMessage = err.message || 'Terlalu banyak permintaan chat. Silakan tunggu sebentar sebelum mencoba lagi.';
       } else if (err.code === 'PROVIDER_UNAVAILABLE') {
         statusCode = 503;
         userMessage = 'Layanan AI saat ini sedang tidak tersedia atau mengalami gangguan.';
@@ -277,13 +388,29 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       }
     }
 
+    // Record failure in idempotency table
+    const isTimeout = err.code === 'PROVIDER_TIMEOUT' || err.code === 'CRM_TOOL_TIMEOUT' || err.code === 'CHAT_REQUEST_TIMEOUT';
+    const finalStatus = isTimeout ? 'TIMEOUT' : 'FAILED';
+    await connection.query(
+      `UPDATE ai_chat_requests 
+       SET status = ?, errorCode = ?, errorMessage = ?, updatedAt = NOW()
+       WHERE tenantId = ? AND userId = ? AND requestId = ?`,
+      [finalStatus, errCode, userMessage.substring(0, 500), tenantId, userId, requestId]
+    ).catch(() => {});
+
+    if (statusCode === 429 && retryAfterSeconds > 0) {
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+    }
+
     res.setHeader('X-Response-Time', `${tracer.getTotalDurationMs()}ms`);
     return res.status(statusCode).json({
       success: false,
       code: errCode,
       message: userMessage,
       error: userMessage,
-      correlationId: tracer.correlationId
+      retryAfterSeconds: retryAfterSeconds > 0 ? retryAfterSeconds : undefined,
+      correlationId: tracer.correlationId,
+      requestId
     });
   } finally {
     connection.release();

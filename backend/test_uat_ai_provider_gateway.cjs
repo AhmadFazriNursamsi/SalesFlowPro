@@ -8,6 +8,7 @@ const { runAiProviderMenuMigration } = require('./dist/migrations/migrate_ai_pro
 const { migrateAiProviderSecrets } = require('./dist/migrations/migrate_ai_provider_secrets.js');
 const { encryptAiSecret, decryptAiSecret, generateMaskedApiKey } = require('./dist/utils/aiEncryption.js');
 const { AIGatewayService } = require('./dist/services/ai/aiGateway.service.js');
+const { ChatRateLimiter } = require('./dist/services/ai/chatRateLimiter.js');
 const { executeCRMTool } = require('./dist/services/ai/crmTools.js');
 
 async function runAiProviderGatewayTests() {
@@ -530,6 +531,7 @@ async function runAiProviderGatewayTests() {
     console.log('\n--- TEST GROUP 15: Rate Limiting ---');
     let hit429 = false;
     let retryAfterHeader = null;
+    let rateLimitResponse = null;
     const testRapidUserToken = await createSession(adminBId);
 
     AIGatewayService.registerMockAdapter('GEMINI', {
@@ -553,10 +555,17 @@ async function runAiProviderGatewayTests() {
       if (r.status === 429) {
         hit429 = true;
         retryAfterHeader = r.headers['retry-after'];
+        rateLimitResponse = r;
         break;
       }
     }
-    assert(hit429 && retryAfterHeader === '300', '15.1 Rate limiter triggers HTTP 429 with Retry-After: 300 header after quota exceeded');
+    const parsedRetryAfter = parseInt(retryAfterHeader, 10);
+    assert(hit429 && parsedRetryAfter > 0 && parsedRetryAfter <= 300, '15.1 Rate limiter triggers HTTP 429 with valid Retry-After header after threshold exceeded');
+    assert(rateLimitResponse?.body?.code === 'CHAT_RATE_LIMITED', '15.2 Rate limiter error body contains code CHAT_RATE_LIMITED');
+    assert(typeof rateLimitResponse?.body?.retryAfterSeconds === 'number', '15.3 Rate limiter returns retryAfterSeconds in body');
+
+    // Reset rate limiter so next tests have clean state
+    ChatRateLimiter.reset();
 
     console.log('\n--- TEST GROUP 16: Provider Failure & Timeout Logging ---');
     AIGatewayService.registerMockAdapter('OPENAI', {
@@ -1274,13 +1283,128 @@ async function runAiProviderGatewayTests() {
       assert(true, '24.7 Live smoke test skipped (no live key in environment)');
     }
 
+    console.log('\n--- TEST GROUP 25: Request Idempotency, Proxy-Aware Isolation & Error Taxonomy ---');
+    ChatRateLimiter.reset();
+
+    // 25.1 Idempotent first call with unique requestId
+    const idemRequestId = `req-test-idem-${Date.now()}`;
+    let adapterCallCount = 0;
+    AIGatewayService.registerMockAdapter('GEMINI', {
+      providerCode: 'GEMINI',
+      generateResponse: async () => {
+        adapterCallCount++;
+        return {
+          content: 'Jawaban unik idempotensi #' + adapterCallCount,
+          tokensUsed: { promptTokens: 10, completionTokens: 10, totalTokens: 20 }
+        };
+      }
+    });
+
+    const firstIdemRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json',
+        'X-Request-Id': idemRequestId
+      },
+      body: { message: 'Halo idempotensi', requestId: idemRequestId }
+    });
+
+    assert(firstIdemRes.status === 200, '25.1 First request with requestId succeeds with HTTP 200');
+    assert(adapterCallCount === 1, '25.2 Adapter called exactly once for initial request');
+    const firstReply = firstIdemRes.body?.reply;
+    const firstMsgId = firstIdemRes.body?.messageId;
+
+    // 25.3 Duplicate request with exact same requestId
+    const secondIdemRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json',
+        'X-Request-Id': idemRequestId
+      },
+      body: { message: 'Halo idempotensi', requestId: idemRequestId }
+    });
+
+    assert(secondIdemRes.status === 200, '25.3 Duplicate request with identical requestId returns HTTP 200 from cache');
+    assert(secondIdemRes.body?.reply === firstReply, '25.4 Cached reply matches first reply identically');
+    assert(secondIdemRes.body?.messageId === firstMsgId, '25.5 Cached messageId matches first messageId identically');
+    assert(adapterCallCount === 1, '25.6 Upstream adapter was NOT called again on duplicate request (cached hit)');
+
+    // 25.7 In-progress collision test (simulating concurrent double submit)
+    const inProgReqId = `req-test-inprog-${Date.now()}`;
+    await pool.query(
+      `INSERT INTO ai_chat_requests (id, tenantId, userId, requestId, status, expiresAt)
+       VALUES (?, ?, ?, ?, 'IN_PROGRESS', DATE_ADD(NOW(), INTERVAL 60 SECOND))`,
+      [`ar_${Date.now()}`, tenantAId, repAId, inProgReqId]
+    );
+
+    const collisionRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json',
+        'X-Request-Id': inProgReqId
+      },
+      body: { message: 'Simulated collision', requestId: inProgReqId }
+    });
+
+    assert(collisionRes.status === 409 && collisionRes.body?.code === 'REQUEST_IN_PROGRESS',
+      '25.7 Concurrent duplicate request returns HTTP 409 REQUEST_IN_PROGRESS');
+
+    // 25.8 Proxy-aware isolation: User C on loopback 127.0.0.1 is not blocked when User B hits rate limit
+    ChatRateLimiter.reset();
+    const rapidUserTokenB = await createSession(adminBId);
+    for (let i = 0; i < 22; i++) {
+      await httpRequest({
+        method: 'POST',
+        path: '/api/chat/messages',
+        headers: { 'Authorization': `Bearer ${rapidUserTokenB}`, 'Content-Type': 'application/json' },
+        body: { message: `Ping B ${i}` }
+      });
+    }
+    // Now User A (different user, same loopback IP) makes request
+    const userARes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: { 'Authorization': `Bearer ${tokenRepA}`, 'Content-Type': 'application/json' },
+      body: { message: 'User A message on shared loopback proxy' }
+    });
+    assert(userARes.status === 200,
+      '25.8 Proxy-aware rate limiter isolates users on shared loopback/proxy IP (User A succeeds while User B is limited)');
+
+    // 25.9 Error taxonomy: Upstream RESOURCE_EXHAUSTED maps to PROVIDER_RATE_LIMITED or PROVIDER_QUOTA_EXCEEDED
+    AIGatewayService.registerMockAdapter('GEMINI', {
+      providerCode: 'GEMINI',
+      generateResponse: async () => {
+        const err = new Error('Quota exceeded for quota metric "Generate Content API requests" and limit "Generate Content requests per day"');
+        err.status = 429;
+        throw err;
+      }
+    });
+
+    const quotaRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: { 'Authorization': `Bearer ${tokenRepA}`, 'Content-Type': 'application/json' },
+      body: { message: 'Test quota error taxonomy' }
+    });
+
+    assert(quotaRes.status === 429 && quotaRes.body?.code === 'PROVIDER_QUOTA_EXCEEDED',
+      '25.9 Gemini quota exhaustion correctly categorized as PROVIDER_QUOTA_EXCEEDED (HTTP 429)');
+
   } catch (err) {
     console.error('Fatal error during test suite:', err);
     failed++;
   } finally {
     AIGatewayService.resetAdapters();
+    ChatRateLimiter.reset();
 
     console.log('\nCleaning up test artifacts...');
+    await pool.query("DELETE FROM ai_chat_requests WHERE requestId LIKE 'req-test-%'").catch(() => {});
     for (const token of cleanupSessions) {
       await pool.query('DELETE FROM auth_sessions WHERE token = ?', [token]).catch(() => {});
     }

@@ -20,6 +20,8 @@ export const AIChat: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [lastCorrelationId, setLastCorrelationId] = useState<string | null>(null);
   const [activeProviderName, setActiveProviderName] = useState<string>('AI Gateway');
   const [actionResolvingId, setActionResolvingId] = useState<string | null>(null);
@@ -27,6 +29,7 @@ export const AIChat: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const isSendingRef = useRef(false);
 
   // Timer for loading state
   useEffect(() => {
@@ -43,6 +46,21 @@ export const AIChat: React.FC = () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [isLoading]);
+
+  // Timer for rate-limit cooldown
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const interval = setInterval(() => {
+      setCooldownSeconds(prev => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [cooldownSeconds]);
 
   // Compute active page context from URL
   const pageContext = useMemo(() => {
@@ -113,7 +131,9 @@ export const AIChat: React.FC = () => {
 
   const handleSendMessage = async (retryText?: string) => {
     const textToSend = retryText || inputValue;
-    if (!textToSend.trim() || isLoading) return;
+    if (!textToSend.trim() || isLoading || isSendingRef.current || cooldownSeconds > 0) return;
+
+    isSendingRef.current = true;
 
     // Cancel any previous pending request
     if (abortControllerRef.current) {
@@ -123,6 +143,10 @@ export const AIChat: React.FC = () => {
     abortControllerRef.current = controller;
 
     setErrorMessage(null);
+    setErrorCode(null);
+
+    const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
     const userMsg: ChatMessage = {
       id: `client-${Date.now()}`,
       sender: 'user',
@@ -140,49 +164,71 @@ export const AIChat: React.FC = () => {
       route: pageContext.route
     };
 
-    const res = await chatApi.sendMessage(
-      userMsg.content,
-      conversationId || undefined,
-      activeCtx,
-      controller.signal
-    );
+    try {
+      const res = await chatApi.sendMessage(
+        userMsg.content,
+        conversationId || undefined,
+        activeCtx,
+        controller.signal,
+        clientRequestId
+      );
 
-    setIsLoading(false);
-    abortControllerRef.current = null;
+      setIsLoading(false);
+      abortControllerRef.current = null;
 
-    if (res.correlationId) {
-      setLastCorrelationId(res.correlationId);
-    }
+      if (res.correlationId) {
+        setLastCorrelationId(res.correlationId);
+      }
 
-    if (!res.success) {
-      if (res.code === 'USER_CANCELLED') {
+      if (!res.success) {
+        if (res.code === 'USER_CANCELLED') {
+          return;
+        }
+        setErrorCode(res.code || 'UNKNOWN_ERROR');
+
+        if (res.code === 'CHAT_RATE_LIMITED' || res.code === 'PROVIDER_RATE_LIMITED') {
+          const waitSec = res.retryAfterSeconds && res.retryAfterSeconds > 0 ? res.retryAfterSeconds : 15;
+          setCooldownSeconds(waitSec);
+          setErrorMessage(res.message || `Terlalu banyak permintaan. Silakan tunggu ${waitSec} detik sebelum mencoba lagi.`);
+        } else if (res.code === 'PROVIDER_QUOTA_EXCEEDED') {
+          setErrorMessage(res.message || 'Kuota API provider Gemini telah habis. Silakan hubungi administrator untuk memperbarui kuota atau beralih provider.');
+        } else if (res.code === 'REQUEST_IN_PROGRESS') {
+          setErrorMessage(res.message || 'Permintaan sebelumnya masih diproses. Silakan tunggu respon selesai.');
+        } else {
+          setErrorMessage(res.message || res.error || 'Terjadi kesalahan saat memproses jawaban AI.');
+        }
         return;
       }
-      setErrorMessage(res.message || res.error || 'Terjadi kesalahan saat memproses jawaban AI.');
-      return;
+
+      if (res.conversationId && res.conversationId !== conversationId) {
+        setConversationId(res.conversationId);
+      }
+
+      if (res.providerCode) {
+        setActiveProviderName(res.modelName || res.providerCode);
+      }
+
+      const aiMsg: ChatMessage = {
+        id: res.messageId || `ai-${Date.now()}`,
+        sender: 'assistant',
+        content: res.reply,
+        actionPreview: res.actionPreview,
+        tokensUsed: res.tokensUsed?.totalTokens,
+        createdAt: new Date().toISOString(),
+      };
+
+      setMessages(prev => [...prev, aiMsg]);
+    } catch (err: any) {
+      setIsLoading(false);
+      abortControllerRef.current = null;
+      setErrorMessage('Terjadi kesalahan tidak terduga pada aplikasi chat.');
+    } finally {
+      isSendingRef.current = false;
     }
-
-    if (res.conversationId && res.conversationId !== conversationId) {
-      setConversationId(res.conversationId);
-    }
-
-    if (res.providerCode) {
-      setActiveProviderName(res.modelName || res.providerCode);
-    }
-
-    const aiMsg: ChatMessage = {
-      id: res.messageId || `ai-${Date.now()}`,
-      sender: 'assistant',
-      content: res.reply,
-      actionPreview: res.actionPreview,
-      tokensUsed: res.tokensUsed?.totalTokens,
-      createdAt: new Date().toISOString(),
-    };
-
-    setMessages(prev => [...prev, aiMsg]);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSendMessage();
@@ -447,19 +493,24 @@ export const AIChat: React.FC = () => {
               <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex flex-col gap-1.5">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <span className="material-symbols-outlined text-[16px] text-rose-600 shrink-0">error</span>
+                    <span className="material-symbols-outlined text-[16px] text-rose-600 shrink-0">
+                      {errorCode === 'PROVIDER_QUOTA_EXCEEDED' ? 'hourglass_disabled' : errorCode === 'REQUEST_IN_PROGRESS' ? 'pending' : 'error'}
+                    </span>
                     <span>{errorMessage}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const lastUserMsg = [...messages].reverse().find(m => m.sender === 'user');
-                      if (lastUserMsg) handleSendMessage(lastUserMsg.content);
-                    }}
-                    className="shrink-0 text-indigo-700 underline font-semibold hover:text-indigo-900"
-                  >
-                    Coba Lagi
-                  </button>
+                  {errorCode !== 'PROVIDER_QUOTA_EXCEEDED' && errorCode !== 'REQUEST_IN_PROGRESS' && (
+                    <button
+                      type="button"
+                      disabled={cooldownSeconds > 0 || isLoading}
+                      onClick={() => {
+                        const lastUserMsg = [...messages].reverse().find(m => m.sender === 'user');
+                        if (lastUserMsg) handleSendMessage(lastUserMsg.content);
+                      }}
+                      className="shrink-0 text-indigo-700 underline font-semibold hover:text-indigo-900 disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed"
+                    >
+                      {cooldownSeconds > 0 ? `Coba Lagi (${cooldownSeconds}s)` : 'Coba Lagi'}
+                    </button>
+                  )}
                 </div>
                 {lastCorrelationId && (
                   <div className="text-[10px] text-slate-400 font-mono pl-5">
@@ -479,14 +530,15 @@ export const AIChat: React.FC = () => {
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Tanya jadwal, follow-up, customer, atau buat task..."
-                className="flex-1 bg-transparent text-sm max-h-28 outline-none resize-none py-1.5 px-2 text-slate-800 placeholder-slate-400"
+                disabled={isLoading || cooldownSeconds > 0}
+                placeholder={cooldownSeconds > 0 ? `Tunggu cooldown selesai (${cooldownSeconds}s)...` : "Tanya jadwal, follow-up, customer, atau buat task..."}
+                className="flex-1 bg-transparent text-sm max-h-28 outline-none resize-none py-1.5 px-2 text-slate-800 placeholder-slate-400 disabled:opacity-50"
                 rows={1}
                 style={{ minHeight: '36px' }}
               />
               <button
                 onClick={() => handleSendMessage()}
-                disabled={!inputValue.trim() || isLoading}
+                disabled={!inputValue.trim() || isLoading || cooldownSeconds > 0}
                 className="w-9 h-9 shrink-0 rounded-lg bg-indigo-600 text-white flex items-center justify-center hover:bg-indigo-700 disabled:opacity-40 disabled:hover:bg-indigo-600 transition-colors shadow-sm"
               >
                 <span className="material-symbols-outlined text-[18px]">send</span>
