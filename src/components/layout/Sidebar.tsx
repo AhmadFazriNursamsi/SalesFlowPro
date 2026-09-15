@@ -45,7 +45,9 @@ const ICON_REGISTRY: Record<string, string> = {
   trending_up: 'trending_up',
   analytics: 'analytics',
   request_quote: 'request_quote',
-  map: 'map'
+  map: 'map',
+  smart_toy: 'smart_toy',
+  bot: 'smart_toy'
 };
 
 export function resolveIcon(iconKey?: string | null): string {

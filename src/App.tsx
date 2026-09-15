@@ -59,6 +59,7 @@ import { NotificationsPage } from './pages/settings/NotificationsPage';
 import { AuditLogsPage } from './pages/admin/AuditLogsPage';
 import { TeamMembersPage } from './pages/team/TeamMembersPage';
 import { SystemSettingsPage } from './pages/settings/SystemSettingsPage';
+import { AIProviderSettingsPage } from './pages/admin/AIProviderSettingsPage';
 
 import { normalizeSemanticRole } from './utils/roleUtils';
 
@@ -270,6 +271,14 @@ export default function App() {
             element={
               <ProtectedRoute requiredPermission="MANAGE_TENANT">
                 <MasterDataPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/admin/ai-providers"
+            element={
+              <ProtectedRoute requiredPlatformUser>
+                <AIProviderSettingsPage mode="platform" />
               </ProtectedRoute>
             }
           />
@@ -594,6 +603,14 @@ export default function App() {
             element={
               <ProtectedRoute requiredRoles={['TENANT_ADMIN', 'SUPER_ADMIN']}>
                 <MasterDataPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/settings/ai-providers"
+            element={
+              <ProtectedRoute requiredRoles={['TENANT_ADMIN', 'SUPER_ADMIN']}>
+                <AIProviderSettingsPage mode="tenant" />
               </ProtectedRoute>
             }
           />

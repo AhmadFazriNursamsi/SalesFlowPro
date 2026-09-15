@@ -1,0 +1,119 @@
+const API_BASE = '/api';
+
+const getAuthHeaders = () => {
+  const token = localStorage.getItem('sfp_auth_token') || '';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json'
+  };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+};
+
+export interface AIProviderConfig {
+  id: string;
+  tenantId?: string | null;
+  providerCode: 'GEMINI' | 'OPENAI' | 'ANTHROPIC' | string;
+  displayName: string;
+  modelName: string;
+  endpoint?: string | null;
+  enabled: boolean;
+  isDefault: boolean;
+  sortOrder: number;
+  capabilities: {
+    vision?: boolean;
+    functionCalling?: boolean;
+    streaming?: boolean;
+    [key: string]: any;
+  };
+  parameters: {
+    temperature?: number;
+    maxTokens?: number;
+    topP?: number;
+    [key: string]: any;
+  };
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TenantAIProviderOption {
+  providerCode: string;
+  displayName: string;
+  modelName: string;
+  isDefault: boolean;
+  capabilities: Record<string, any>;
+}
+
+export const aiProvidersApi = {
+  // Super Admin: Get platform providers
+  getPlatformProviders: async (): Promise<AIProviderConfig[]> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/platform`, {
+      headers: getAuthHeaders()
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Failed to fetch platform AI providers (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    return data.providers || [];
+  },
+
+  // Super Admin: Create platform provider
+  createPlatformProvider: async (
+    payload: Omit<AIProviderConfig, 'id' | 'tenantId' | 'createdAt' | 'updatedAt'>
+  ): Promise<any> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/platform`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to create platform AI provider (HTTP ${res.status})`);
+    }
+    return data;
+  },
+
+  // Super Admin: Update platform provider
+  updatePlatformProvider: async (
+    id: string,
+    payload: Partial<Omit<AIProviderConfig, 'id' | 'tenantId'>>
+  ): Promise<any> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/platform/${id}`, {
+      method: 'PUT',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to update platform AI provider (HTTP ${res.status})`);
+    }
+    return data;
+  },
+
+  // Tenant Admin: Get providers available for tenant
+  getTenantProviders: async (): Promise<TenantAIProviderOption[]> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/tenant`, {
+      headers: getAuthHeaders()
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Failed to fetch tenant AI providers (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    return data.providers || [];
+  },
+
+  // Tenant Admin: Select active default provider for tenant
+  selectTenantProvider: async (providerCode: string): Promise<any> => {
+    const res = await fetch(`${API_BASE}/master-data/ai-providers/tenant/select`, {
+      method: 'PUT',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ providerCode })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to select tenant AI provider (HTTP ${res.status})`);
+    }
+    return data;
+  }
+};

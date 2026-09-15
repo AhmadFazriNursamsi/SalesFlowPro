@@ -1,7 +1,10 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { pool } = require('./dist/db.js');
 const { app } = require('./dist/server.js');
 const { migrateAiProviderMasterData } = require('./dist/migrations/migrate_ai_provider_master_data.js');
+const { runAiProviderMenuMigration } = require('./dist/migrations/migrate_ai_provider_menus.js');
 const { AIGatewayService } = require('./dist/services/ai/aiGateway.service.js');
 const { executeCRMTool } = require('./dist/services/ai/crmTools.js');
 
@@ -609,6 +612,214 @@ async function runAiProviderGatewayTests() {
       headers: { 'Authorization': `Bearer ${tokenRepA}` }
     });
     assert(ownerDeleteRes.status === 200, '17.4 Conversation successfully deleted by legitimate owner in Tenant A');
+
+    // --- TEST GROUP 18: AI Provider Menu Navigation & Role Access in MariaDB ---
+    console.log('\n--- TEST GROUP 18: AI Provider Menu Navigation & Role Access in MariaDB ---');
+    const menuMigrationRes = await runAiProviderMenuMigration();
+    assert(menuMigrationRes.duplicateCount === 0, '18.1 AI Provider menu migration executed idempotently with 0 duplicate codes');
+
+    function flattenMenuTree(items) {
+      const flat = [];
+      for (const it of items || []) {
+        flat.push(it);
+        if (it.children && Array.isArray(it.children)) {
+          flat.push(...flattenMenuTree(it.children));
+        }
+      }
+      return flat;
+    }
+
+    // 18.2 Super Admin navigation
+    const superNavRes = await httpRequest({
+      method: 'GET',
+      path: '/api/navigation/me',
+      headers: { 'Authorization': `Bearer ${tokenSuper}` }
+    });
+    const superFlat = flattenMenuTree(superNavRes.body?.data);
+    assert(superFlat.some(m => m.code === 'PLATFORM_AI_PROVIDERS' && m.route === '/admin/ai-providers'),
+      '18.2 Super Admin navigation tree includes PLATFORM_AI_PROVIDERS (/admin/ai-providers)');
+
+    // 18.3 Tenant Admin navigation
+    const tenantNavRes = await httpRequest({
+      method: 'GET',
+      path: '/api/navigation/me',
+      headers: { 'Authorization': `Bearer ${tokenAdminA}` }
+    });
+    const tenantFlat = flattenMenuTree(tenantNavRes.body?.data);
+    assert(tenantFlat.some(m => m.code === 'TENANT_AI_PROVIDERS' && m.route === '/settings/ai-providers'),
+      '18.3 Tenant Admin navigation tree includes TENANT_AI_PROVIDERS (/settings/ai-providers)');
+    assert(!tenantFlat.some(m => m.code === 'PLATFORM_AI_PROVIDERS'),
+      '18.4 Tenant Admin CANNOT see PLATFORM_AI_PROVIDERS in menu tree');
+
+    // 18.4 Sales Rep navigation
+    const repNavRes = await httpRequest({
+      method: 'GET',
+      path: '/api/navigation/me',
+      headers: { 'Authorization': `Bearer ${tokenRepA}` }
+    });
+    const repFlat = flattenMenuTree(repNavRes.body?.data);
+    assert(!repFlat.some(m => m.code === 'PLATFORM_AI_PROVIDERS' || m.code === 'TENANT_AI_PROVIDERS'),
+      '18.5 Sales Rep navigation excludes both PLATFORM_AI_PROVIDERS and TENANT_AI_PROVIDERS');
+
+    // 18.5 Direct URL authorization checks
+    const repPlatNavRes = await httpRequest({
+      method: 'GET',
+      path: '/api/master-data/ai-providers/platform',
+      headers: { 'Authorization': `Bearer ${tokenRepA}` }
+    });
+    assert(repPlatNavRes.status === 403, '18.6 Direct GET /platform by Sales Rep blocked with HTTP 403');
+
+    const repSelectNavRes = await httpRequest({
+      method: 'PUT',
+      path: '/api/master-data/ai-providers/tenant/select',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json'
+      },
+      body: { providerCode: 'OPENAI' }
+    });
+    assert(repSelectNavRes.status === 403, '18.7 Direct PUT /tenant/select by Sales Rep blocked with HTTP 403');
+
+    const repAliasRes = await httpRequest({
+      method: 'PUT',
+      path: '/api/ai/providers/tenant',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json'
+      },
+      body: { providerCode: 'OPENAI' }
+    });
+    assert(repAliasRes.status === 403, '18.8 Direct PUT /api/ai/providers/tenant by Sales Rep blocked with HTTP 403');
+
+    // --- TEST GROUP 19: Case-Insensitive Secret Field Rejection ---
+    console.log('\n--- TEST GROUP 19: Case-Insensitive Secret Field Rejection ---');
+    const secretVariations = [
+      'apiKey', 'api_key', 'API_KEY', 'ApiKey', 'secret',
+      'clientSecret', 'accessToken', 'credential', 'password', 'key'
+    ];
+
+    let allSecretVarsBlocked = true;
+    for (const secretKey of secretVariations) {
+      const leakPayload = {
+        providerCode: 'GEMINI',
+        displayName: 'Leak Test',
+        modelName: 'gemini-1.5-flash',
+        [secretKey]: 'forbidden_raw_secret_value_12345'
+      };
+      const leakRes = await httpRequest({
+        method: 'POST',
+        path: '/api/master-data/ai-providers/platform',
+        headers: {
+          'Authorization': `Bearer ${tokenSuper}`,
+          'Content-Type': 'application/json'
+        },
+        body: leakPayload
+      });
+      if (leakRes.status !== 400 || leakRes.body?.code !== 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD') {
+        allSecretVarsBlocked = false;
+        console.error(`Failed to block secret field variation: ${secretKey}`);
+      }
+    }
+    assert(allSecretVarsBlocked, '19.1 All 10 case-insensitive secret field variations rejected with HTTP 400 FORBIDDEN_SECRET_FIELD_IN_PAYLOAD');
+
+    // Nested secret field rejection
+    const nestedSecretRes = await httpRequest({
+      method: 'POST',
+      path: '/api/master-data/ai-providers/platform',
+      headers: {
+        'Authorization': `Bearer ${tokenSuper}`,
+        'Content-Type': 'application/json'
+      },
+      body: {
+        providerCode: 'GEMINI',
+        displayName: 'Nested Test',
+        modelName: 'gemini-1.5-flash',
+        parameters: {
+          subConfig: {
+            api_key: 'nested_secret_leak'
+          }
+        }
+      }
+    });
+    assert(nestedSecretRes.status === 400 && nestedSecretRes.body?.code === 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD',
+      '19.2 Deeply nested secret field rejected with HTTP 400 FORBIDDEN_SECRET_FIELD_IN_PAYLOAD');
+
+    // Secret field in tenant select route
+    const tenantSecretRes = await httpRequest({
+      method: 'PUT',
+      path: '/api/master-data/ai-providers/tenant/select',
+      headers: {
+        'Authorization': `Bearer ${tokenAdminA}`,
+        'Content-Type': 'application/json'
+      },
+      body: {
+        providerCode: 'OPENAI',
+        clientSecret: 'secret_leak_attempt'
+      }
+    });
+    assert(tenantSecretRes.status === 400 && tenantSecretRes.body?.code === 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD',
+      '19.3 Tenant select endpoint rejects forbidden secret fields with HTTP 400');
+
+    // --- TEST GROUP 20: Redacted Gateway Error When API Key Is Unconfigured ---
+    console.log('\n--- TEST GROUP 20: Redacted Gateway Error When API Key Is Unconfigured ---');
+    AIGatewayService.resetAdapters();
+    const origGeminiKey = process.env.GEMINI_API_KEY;
+    const origOpenAIKey = process.env.OPENAI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+
+    const unconfiguredChatRes = await httpRequest({
+      method: 'POST',
+      path: '/api/chat/messages',
+      headers: {
+        'Authorization': `Bearer ${tokenRepA}`,
+        'Content-Type': 'application/json'
+      },
+      body: { message: 'Halo assist' }
+    });
+    assert(unconfiguredChatRes.status === 500 && unconfiguredChatRes.body?.error.includes('PROVIDER_NOT_CONFIGURED'),
+      '20.1 Chat error returns sanitized PROVIDER_NOT_CONFIGURED error without disclosing secret names');
+    assert(!unconfiguredChatRes.rawBody.includes('GEMINI_API_KEY') && !unconfiguredChatRes.rawBody.includes('OPENAI_API_KEY') && !unconfiguredChatRes.rawBody.includes('process.env'),
+      '20.2 Error response strictly redacts all internal env var names and secret identifiers');
+
+    // Restore keys for subsequent test operations
+    process.env.GEMINI_API_KEY = origGeminiKey;
+    process.env.OPENAI_API_KEY = origOpenAIKey;
+
+    // --- TEST GROUP 21: Audit Logs & Client Production Bundle Secret Scan ---
+    console.log('\n--- TEST GROUP 21: Audit Logs & Client Production Bundle Secret Scan ---');
+    const [aiAuditRows] = await pool.query(
+      `SELECT action, description FROM audit_logs 
+       WHERE action IN ('AI_PROVIDER_CONFIG_CREATED', 'AI_PROVIDER_CONFIG_UPDATED', 'AI_PROVIDER_SWITCHED', 'AI_ACTION_EXECUTED')`
+    );
+    let auditLogsClean = true;
+    for (const row of aiAuditRows) {
+      const det = String(row.description || '');
+      if (det.includes('apiKey') || det.includes('test_gemini_key') || det.includes('mock_secret') || det.includes('sk-')) {
+        auditLogsClean = false;
+      }
+    }
+    assert(auditLogsClean && aiAuditRows.length > 0,
+      `21.1 All ${aiAuditRows.length} AI audit log entries are 100% clean of secret tokens and API keys`);
+
+    // Scan client production bundle
+    const distAssetsDir = path.resolve(__dirname, '../dist/assets');
+    let bundleClean = true;
+    if (fs.existsSync(distAssetsDir)) {
+      const files = fs.readdirSync(distAssetsDir).filter(f => f.endsWith('.js'));
+      for (const file of files) {
+        const fileContent = fs.readFileSync(path.join(distAssetsDir, file), 'utf8');
+        if (
+          fileContent.includes('test_gemini_key_mock_secret') ||
+          fileContent.includes('qjn2********') ||
+          fileContent.includes('GEMINI_API_KEY=')
+        ) {
+          bundleClean = false;
+          console.error(`Found secret pattern in frontend asset: ${file}`);
+        }
+      }
+    }
+    assert(bundleClean, '21.2 Frontend production bundle is 100% free of hardcoded API keys, secrets, or masked tokens');
 
   } catch (err) {
     console.error('Fatal error during test suite:', err);

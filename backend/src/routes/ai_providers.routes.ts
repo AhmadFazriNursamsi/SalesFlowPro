@@ -4,6 +4,45 @@ import { logAudit } from '../utils/audit';
 
 export const aiProvidersRoutes = Router();
 
+// Recursively checks for forbidden secret keys (case-insensitive, underscore/dash agnostic)
+export function hasForbiddenSecretFields(obj: any): boolean {
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj)) {
+    return obj.some(hasForbiddenSecretFields);
+  }
+  for (const [key, val] of Object.entries(obj)) {
+    const normalizedKey = key.toLowerCase().replace(/[-_\s]/g, '');
+    if (
+      normalizedKey.includes('apikey') ||
+      normalizedKey.includes('secret') ||
+      normalizedKey.includes('token') ||
+      normalizedKey.includes('credential') ||
+      normalizedKey.includes('password') ||
+      normalizedKey.includes('privatekey') ||
+      normalizedKey === 'key' ||
+      normalizedKey === 'auth'
+    ) {
+      return true;
+    }
+    if (typeof val === 'object' && val !== null) {
+      if (hasForbiddenSecretFields(val)) return true;
+    }
+  }
+  return false;
+}
+
+// Middleware: immediately reject any request payload containing secret fields
+aiProvidersRoutes.use((req: any, res: any, next: any) => {
+  if (hasForbiddenSecretFields(req.body) || hasForbiddenSecretFields(req.query)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Payload mengandung field rahasia terlarang. API key tidak boleh dikirim melalui API atau disimpan di database.',
+      code: 'FORBIDDEN_SECRET_FIELD_IN_PAYLOAD'
+    });
+  }
+  next();
+});
+
 // Helper: validate endpoint to prevent SSRF
 function validateSafeEndpoint(endpoint?: string | null): boolean {
   if (!endpoint) return true;
@@ -16,9 +55,12 @@ function validateSafeEndpoint(endpoint?: string | null): boolean {
       host === '127.0.0.1' ||
       host === '::1' ||
       host.endsWith('.local') ||
+      host.endsWith('.internal') ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
-      host.match(/^172\.(1[6-9]|2[0-9]|3[0-1])\./)
+      host.match(/^172\.(1[6-9]|2[0-9]|3[0-1])\./) ||
+      host.startsWith('169.254.') ||
+      host === '0.0.0.0'
     ) {
       return false;
     }
@@ -306,8 +348,8 @@ aiProvidersRoutes.get('/tenant', async (req: any, res: any) => {
   }
 });
 
-// 5. PUT /api/master-data/ai-providers/tenant/select
-aiProvidersRoutes.put('/tenant/select', async (req: any, res: any) => {
+// 5. PUT /api/master-data/ai-providers/tenant/select & PUT /api/master-data/ai-providers/tenant
+const handleSelectTenantProvider = async (req: any, res: any) => {
   const actorRole = req.userRoleCode || req.userRole;
   const tenantId = req.userTenantId;
 
@@ -403,4 +445,7 @@ aiProvidersRoutes.put('/tenant/select', async (req: any, res: any) => {
   } finally {
     connection.release();
   }
-});
+};
+
+aiProvidersRoutes.put('/tenant/select', handleSelectTenantProvider);
+aiProvidersRoutes.put('/tenant', handleSelectTenantProvider);

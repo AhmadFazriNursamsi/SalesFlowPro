@@ -3,6 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { masterDataApi } from '../../services/masterDataApi';
 import { MasterDataItem } from '../../types';
 import { MasterDataIndicator, isColorValue } from '../../components/master-data/MasterDataIndicator';
+import { AIProviderSettingsPage } from './AIProviderSettingsPage';
 
 const TYPE_B_CATEGORIES: string[] = [
   'project_stages',
@@ -17,7 +18,7 @@ export const MasterDataPage: React.FC = () => {
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const effectiveTenantId = isSuperAdmin ? 'platform' : currentTenant?.id || '';
 
-  const [selectedCategory, setSelectedCategory] = useState<MasterDataItem['category'] | 'visit_reminder_defaults'>('task_priorities');
+  const [selectedCategory, setSelectedCategory] = useState<MasterDataItem['category'] | 'visit_reminder_defaults' | 'ai_providers'>('task_priorities');
   const [items, setItems] = useState<MasterDataItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -58,7 +59,7 @@ export const MasterDataPage: React.FC = () => {
   const [isSavingDefaults, setIsSavingDefaults] = useState(false);
   const [defaultsMsg, setDefaultsMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
-  const categories: { id: MasterDataItem['category'] | 'visit_reminder_defaults'; name: string; icon: string }[] = [
+  const categories: { id: MasterDataItem['category'] | 'visit_reminder_defaults' | 'ai_providers'; name: string; icon: string }[] = [
     { id: 'task_types', name: 'Task Types', icon: 'label' },
     { id: 'follow_up_types', name: 'Follow-up Types', icon: 'call' },
     { id: 'task_priorities', name: 'Task Priorities', icon: 'priority_high' },
@@ -69,10 +70,11 @@ export const MasterDataPage: React.FC = () => {
     { id: 'project_stages', name: 'Project Stages', icon: 'monetization_on' },
     { id: 'departments', name: 'Departments', icon: 'corporate_fare' },
     { id: 'positions', name: 'Positions', icon: 'badge' },
-    ...(isSuperAdmin ? [{ id: 'visit_reminder_defaults' as any, name: 'Visit Reminder Defaults', icon: 'notifications_active' }] : [])
+    ...(isSuperAdmin ? [{ id: 'visit_reminder_defaults' as any, name: 'Visit Reminder Defaults', icon: 'notifications_active' }] : []),
+    { id: 'ai_providers' as any, name: 'AI Providers & Models', icon: 'smart_toy' }
   ];
 
-  const isTypeB = selectedCategory !== 'visit_reminder_defaults' && TYPE_B_CATEGORIES.includes(selectedCategory);
+  const isTypeB = selectedCategory !== 'visit_reminder_defaults' && selectedCategory !== 'ai_providers' && TYPE_B_CATEGORIES.includes(selectedCategory);
 
   const loadDefaults = async () => {
     setIsLoading(true);
@@ -92,6 +94,9 @@ export const MasterDataPage: React.FC = () => {
   const loadData = async (cat: any) => {
     if (cat === 'visit_reminder_defaults') {
       await loadDefaults();
+      return;
+    }
+    if (cat === 'ai_providers') {
       return;
     }
     setIsLoading(true);
@@ -454,6 +459,10 @@ export const MasterDataPage: React.FC = () => {
                   </button>
                 </div>
               </form>
+            </div>
+          ) : selectedCategory === 'ai_providers' ? (
+            <div className="p-6">
+              <AIProviderSettingsPage mode={isSuperAdmin ? 'platform' : 'tenant'} embedded={true} />
             </div>
           ) : (
             <>

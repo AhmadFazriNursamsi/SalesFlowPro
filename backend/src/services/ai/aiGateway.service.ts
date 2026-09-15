@@ -51,7 +51,17 @@ export class AIGatewayService {
         [tenantId]
       );
       if (tenantRows.length > 0) {
-        return tenantRows[0];
+        const tRow = tenantRows[0];
+        // Ensure platform policy allows this provider
+        const [platCheck]: any = await pool.query(
+          `SELECT * FROM ai_provider_configs 
+           WHERE tenantId IS NULL AND providerCode = ? AND enabled = 1`,
+          [tRow.providerCode]
+        );
+        if (platCheck.length > 0) {
+          return tRow;
+        }
+        console.warn(`[AI Gateway] Tenant selected provider ${tRow.providerCode} is disabled by platform policy. Falling back to platform default.`);
       }
     }
 
@@ -65,7 +75,7 @@ export class AIGatewayService {
       return platRows[0];
     }
 
-    throw new Error('NO_ACTIVE_AI_PROVIDER: Belum ada AI Provider yang aktif di sistem.');
+    throw new Error('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.');
   }
 
   /**
@@ -100,13 +110,13 @@ export class AIGatewayService {
     const adapter = this.adapters.get(providerCode);
 
     if (!adapter) {
-      throw new Error(`PROVIDER_ADAPTER_NOT_FOUND: Adapter untuk ${providerCode} tidak ditemukan.`);
+      throw new Error(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`);
     }
 
-    // Verify API Key
+    // Verify API Key in server environment (strictly redacted if missing)
     const apiKey = getProviderApiKey(providerCode);
     if (!apiKey) {
-      throw new Error(`PROVIDER_KEY_NOT_CONFIGURED: API Key untuk ${providerCode} belum dikonfigurasi di backend environment.`);
+      throw new Error(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`);
     }
 
     // Parse parameters

@@ -75,6 +75,7 @@ app.use('/api/tenant/analytics-settings', authMiddleware, tenantMiddleware, tena
 app.use('/api/tenants', authMiddleware, tenantsRoutes);
 app.use('/api', authMiddleware, genericRoutes);
 app.use('/api/master-data/ai-providers', authMiddleware, aiProvidersRoutes);
+app.use('/api/ai/providers', authMiddleware, aiProvidersRoutes);
 app.use('/api/master-data', authMiddleware, masterDataRoutes);
 app.use('/api/system/integrations', authMiddleware, integrationsRoutes);
 app.use('/api/system', authMiddleware, systemRoutes);
