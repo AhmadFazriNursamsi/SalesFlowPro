@@ -23,4 +23,21 @@ export const env = {
   DB_PASSWORD: process.env.DB_PASSWORD || '',
   DB_NAME: dbName,
   AUTH_SESSION_TTL_HOURS: parsedTtl,
+  // AI Provider Secrets (Server-side only, never sent to client or database)
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY || '',
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || '',
+};
+
+export const getProviderApiKey = (providerCode: string): string | null => {
+  const code = (providerCode || '').toUpperCase().trim();
+  if (code === 'GEMINI') return process.env.GEMINI_API_KEY || env.GEMINI_API_KEY || null;
+  if (code === 'OPENAI') return process.env.OPENAI_API_KEY || env.OPENAI_API_KEY || null;
+  if (code === 'ANTHROPIC') return process.env.ANTHROPIC_API_KEY || env.ANTHROPIC_API_KEY || null;
+  return null;
+};
+
+export const hasProviderApiKey = (providerCode: string): boolean => {
+  const key = getProviderApiKey(providerCode);
+  return Boolean(key && key.trim().length > 0 && !key.includes('your_') && !key.includes('_key_here'));
 };

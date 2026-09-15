@@ -31,6 +31,8 @@ import { navigationRoutes } from './routes/navigation.routes';
 import { platformMenusRoutes } from './routes/platformMenus.routes';
 import { reportsRoutes } from './routes/reports.routes';
 import { interventionPoliciesRoutes, tenantAnalyticsSettingsRoutes } from './routes/intervention_policies.routes';
+import { aiProvidersRoutes } from './routes/ai_providers.routes';
+import { chatRoutes } from './routes/chat.routes';
 import { startVisitReminderScheduler } from './workers/visitReminder.worker';
 
 import { authMiddleware } from './middleware/auth';
@@ -72,6 +74,7 @@ app.use('/api/tenant/project-intervention-policies', authMiddleware, tenantMiddl
 app.use('/api/tenant/analytics-settings', authMiddleware, tenantMiddleware, tenantAnalyticsSettingsRoutes);
 app.use('/api/tenants', authMiddleware, tenantsRoutes);
 app.use('/api', authMiddleware, genericRoutes);
+app.use('/api/master-data/ai-providers', authMiddleware, aiProvidersRoutes);
 app.use('/api/master-data', authMiddleware, masterDataRoutes);
 app.use('/api/system/integrations', authMiddleware, integrationsRoutes);
 app.use('/api/system', authMiddleware, systemRoutes);
@@ -79,6 +82,7 @@ app.use('/api/notifications', authMiddleware, notificationsRoutes);
 app.use('/api/navigation', authMiddleware, navigationRoutes);
 app.use('/api/platform/menus', authMiddleware, platformMenusRoutes);
 app.use('/api/reports', authMiddleware, tenantMiddleware, reportsRoutes);
+app.use('/api/chat', authMiddleware, tenantMiddleware, chatRoutes);
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint Not Found', path: req.originalUrl }));
 

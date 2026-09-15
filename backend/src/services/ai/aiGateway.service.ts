@@ -1,0 +1,251 @@
+import { pool } from '../../db';
+import { getProviderApiKey, hasProviderApiKey } from '../../env';
+import {
+  AIProviderAdapter,
+  AIProviderConfigRow,
+  AIRequest,
+  AIResponse,
+  AIMessage,
+  AIExecutionContext,
+  AIToolCall
+} from './types';
+import { GeminiAdapter } from './adapters/gemini.adapter';
+import { OpenAIAdapter } from './adapters/openai.adapter';
+import { AnthropicAdapter } from './adapters/anthropic.adapter';
+import { CRM_TOOL_DEFINITIONS, executeCRMTool, CRMToolResult } from './crmTools';
+
+export class AIGatewayService {
+  private static adapters: Map<string, AIProviderAdapter> = new Map<string, AIProviderAdapter>([
+    ['GEMINI', new GeminiAdapter()],
+    ['OPENAI', new OpenAIAdapter()],
+    ['ANTHROPIC', new AnthropicAdapter()]
+  ]);
+
+  // Allows injecting mock adapters for automated tests without external API calls
+  public static registerMockAdapter(providerCode: string, adapter: AIProviderAdapter) {
+    this.adapters.set(providerCode.toUpperCase(), adapter);
+  }
+
+  public static resetAdapters() {
+    this.adapters = new Map<string, AIProviderAdapter>([
+      ['GEMINI', new GeminiAdapter()],
+      ['OPENAI', new OpenAIAdapter()],
+      ['ANTHROPIC', new AnthropicAdapter()]
+    ]);
+  }
+
+  /**
+   * Resolve active AI provider for a tenant.
+   * Priority:
+   * 1. Active default provider configured specifically for tenant.
+   * 2. Active default provider configured globally at platform level (tenantId IS NULL).
+   * 3. First enabled provider available for tenant or platform.
+   */
+  public static async resolveActiveProvider(tenantId?: string | null): Promise<AIProviderConfigRow> {
+    if (tenantId) {
+      // 1. Tenant-specific override
+      const [tenantRows]: any = await pool.query(
+        `SELECT * FROM ai_provider_configs 
+         WHERE tenantId = ? AND enabled = 1 
+         ORDER BY isDefault DESC, sortOrder ASC LIMIT 1`,
+        [tenantId]
+      );
+      if (tenantRows.length > 0) {
+        return tenantRows[0];
+      }
+    }
+
+    // 2. Platform blueprint default
+    const [platRows]: any = await pool.query(
+      `SELECT * FROM ai_provider_configs 
+       WHERE tenantId IS NULL AND enabled = 1 
+       ORDER BY isDefault DESC, sortOrder ASC LIMIT 1`
+    );
+    if (platRows.length > 0) {
+      return platRows[0];
+    }
+
+    throw new Error('NO_ACTIVE_AI_PROVIDER: Belum ada AI Provider yang aktif di sistem.');
+  }
+
+  /**
+   * Sanitizes prompt text by stripping potential tokens, passwords, and sensitive keys.
+   */
+  public static sanitizePrompt(text: string): string {
+    if (!text) return '';
+    return text
+      .replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, 'Bearer [REDACTED]')
+      .replace(/password\s*[:=]\s*['"]?[^'"\s]+['"]?/gi, 'password: [REDACTED]')
+      .replace(/(AIza[0-9A-Za-z-_]{35})/g, '[REDACTED_KEY]')
+      .replace(/(sk-[a-zA-Z0-9]{20,})/g, '[REDACTED_KEY]');
+  }
+
+  /**
+   * Execute chat completion with function calling loop.
+   */
+  public static async processChat(
+    context: AIExecutionContext,
+    messages: AIMessage[],
+    activeContext?: { entityType?: string; entityId?: string; route?: string }
+  ): Promise<{
+    reply: string;
+    actionPreview?: CRMToolResult;
+    providerCode: string;
+    modelName: string;
+    tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number };
+  }> {
+    const startTime = Date.now();
+    const providerConfig = await this.resolveActiveProvider(context.tenantId);
+    const providerCode = providerConfig.providerCode.toUpperCase();
+    const adapter = this.adapters.get(providerCode);
+
+    if (!adapter) {
+      throw new Error(`PROVIDER_ADAPTER_NOT_FOUND: Adapter untuk ${providerCode} tidak ditemukan.`);
+    }
+
+    // Verify API Key
+    const apiKey = getProviderApiKey(providerCode);
+    if (!apiKey) {
+      throw new Error(`PROVIDER_KEY_NOT_CONFIGURED: API Key untuk ${providerCode} belum dikonfigurasi di backend environment.`);
+    }
+
+    // Parse parameters
+    let params: any = {};
+    if (providerConfig.parameters) {
+      params = typeof providerConfig.parameters === 'string'
+        ? JSON.parse(providerConfig.parameters)
+        : providerConfig.parameters;
+    }
+
+    // Construct robust system persona & grounding instructions
+    let systemInstruction = `
+Anda adalah SalesFlow Pro AI Assistant, asisten CRM penjualan profesional dan cerdas untuk perusahaan.
+Identitas Pengguna:
+- User ID: ${context.userId}
+- Tenant ID: ${context.tenantId}
+- Role: ${context.userRole}
+- Data Scope: ${context.userDataScope}
+
+Aturan Ketat & Keamanan:
+1. Anda HANYA boleh mengakses data pelanggan, proyek, tugas, follow-up, dan jadwal melalui tools resmi yang disediakan.
+2. DILARANG KERAS mengarang (hallucinate) nama customer, ID data, atau nominal penjualan yang tidak ada di dalam hasil tools.
+3. JANGAN PERNAH menampilkan atau meminta API key, password, token sesi, atau data sensitif sistem.
+4. Anda TIDAK BISA menulis atau mengubah database CRM secara langsung. Untuk tindakan seperti membuat follow-up, task, atau visit, gunakan tool Action Preview yang relevan (misalnya createFollowUpPreview). Tindakan tersebut akan diajukan sebagai DRAFT konfirmasi untuk disetujui pengguna terlebih dahulu.
+5. Jawablah dengan bahasa Indonesia yang ramah, ringkas, terstruktur, dan profesional.
+    `.trim();
+
+    if (activeContext && (activeContext.entityType || activeContext.route)) {
+      systemInstruction += `\nKonteks Halaman Saat Ini: ${activeContext.entityType || 'General'} (ID: ${activeContext.entityId || '-'}, Route: ${activeContext.route || '-'})`;
+    }
+
+    // Sanitize user messages
+    const sanitizedMessages: AIMessage[] = messages.map(m => ({
+      ...m,
+      content: this.sanitizePrompt(m.content)
+    }));
+
+    const conversationHistory: AIMessage[] = [...sanitizedMessages];
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let finalContent = '';
+    let generatedActionPreview: CRMToolResult | undefined;
+
+    // Tool calling iteration loop (max 3 rounds to avoid infinite loops)
+    let rounds = 0;
+    const maxRounds = 3;
+
+    while (rounds < maxRounds) {
+      rounds++;
+
+      const aiRequest: AIRequest = {
+        messages: conversationHistory,
+        systemInstruction,
+        tools: CRM_TOOL_DEFINITIONS,
+        modelName: providerConfig.modelName,
+        endpoint: providerConfig.endpoint || undefined,
+        parameters: {
+          temperature: params.temperature ?? 0.2,
+          maxTokens: params.maxTokens ?? 2048,
+          timeoutMs: params.timeoutMs ?? 20000
+        }
+      };
+
+      let response: AIResponse;
+      try {
+        response = await adapter.generateResponse(aiRequest, apiKey);
+      } catch (err: any) {
+        console.error(`[AI Gateway] Error calling ${providerCode}:`, err.message);
+        // Log failure in ai_usage_logs
+        await pool.query(
+          `INSERT INTO ai_usage_logs (id, tenantId, userId, providerCode, modelName, latencyMs, status, errorMessage)
+           VALUES (UUID(), ?, ?, ?, ?, ?, 'FAILED', ?)`,
+          [context.tenantId, context.userId, providerCode, providerConfig.modelName, Date.now() - startTime, err.message?.substring(0, 250)]
+        ).catch(() => {});
+        throw err;
+      }
+
+      if (response.tokensUsed) {
+        totalPromptTokens += response.tokensUsed.promptTokens;
+        totalCompletionTokens += response.tokensUsed.completionTokens;
+      }
+
+      finalContent = response.content || '';
+
+      // Check for tool calls
+      if (response.toolCalls && response.toolCalls.length > 0) {
+        conversationHistory.push({
+          role: 'assistant',
+          content: response.content || '',
+          toolCalls: response.toolCalls
+        });
+
+        for (const tc of response.toolCalls) {
+          const toolResult = await executeCRMTool(tc.name, tc.arguments, context);
+          if (toolResult.isActionPreview) {
+            generatedActionPreview = toolResult;
+          }
+
+          conversationHistory.push({
+            role: 'tool',
+            name: tc.name,
+            toolCallId: tc.id,
+            content: JSON.stringify(toolResult.data || toolResult.actionPayload || { success: toolResult.success, error: toolResult.error })
+          });
+        }
+      } else {
+        // No further tool calls, finished!
+        break;
+      }
+    }
+
+    const latencyMs = Date.now() - startTime;
+
+    // Log success in ai_usage_logs
+    await pool.query(
+      `INSERT INTO ai_usage_logs (id, tenantId, userId, providerCode, modelName, promptTokens, completionTokens, totalTokens, latencyMs, status)
+       VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS')`,
+      [
+        context.tenantId,
+        context.userId,
+        providerCode,
+        providerConfig.modelName,
+        totalPromptTokens,
+        totalCompletionTokens,
+        totalPromptTokens + totalCompletionTokens,
+        latencyMs
+      ]
+    ).catch(() => {});
+
+    return {
+      reply: finalContent,
+      actionPreview: generatedActionPreview,
+      providerCode,
+      modelName: providerConfig.modelName,
+      tokensUsed: {
+        promptTokens: totalPromptTokens,
+        completionTokens: totalCompletionTokens,
+        totalTokens: totalPromptTokens + totalCompletionTokens
+      }
+    };
+  }
+}

@@ -241,6 +241,79 @@ async function setupDatabase() {
       lastErrorMessage TEXT
     )`,
 
+    // AI PROVIDER & CHATBOT SYSTEM
+    `CREATE TABLE IF NOT EXISTS ai_provider_configs (
+      id VARCHAR(64) PRIMARY KEY,
+      tenantId VARCHAR(64) NULL,
+      scopeKey VARCHAR(64) GENERATED ALWAYS AS (COALESCE(tenantId, '__PLATFORM__')) STORED,
+      providerCode VARCHAR(32) NOT NULL,
+      displayName VARCHAR(100) NOT NULL,
+      modelName VARCHAR(100) NOT NULL,
+      endpoint VARCHAR(255) NULL,
+      enabled BOOLEAN NOT NULL DEFAULT 1,
+      isDefault BOOLEAN NOT NULL DEFAULT 0,
+      sortOrder INT NOT NULL DEFAULT 0,
+      capabilities LONGTEXT NULL,
+      parameters LONGTEXT NULL,
+      createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_scope_provider (scopeKey, providerCode),
+      INDEX idx_ai_provider_lookup (tenantId, enabled, isDefault)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ai_conversations (
+      id VARCHAR(64) PRIMARY KEY,
+      tenantId VARCHAR(64) NOT NULL,
+      userId VARCHAR(64) NOT NULL,
+      title VARCHAR(255) NOT NULL DEFAULT 'Percakapan Baru',
+      entityType VARCHAR(50) NULL,
+      entityId VARCHAR(64) NULL,
+      createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_ai_conv_tenant_user (tenantId, userId),
+      INDEX idx_ai_conv_updated (updatedAt)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ai_action_previews (
+      id VARCHAR(64) PRIMARY KEY,
+      conversationId VARCHAR(64) NOT NULL,
+      tenantId VARCHAR(64) NOT NULL,
+      userId VARCHAR(64) NOT NULL,
+      actionType VARCHAR(50) NOT NULL,
+      payload LONGTEXT NOT NULL,
+      status ENUM('PENDING', 'CONFIRMED', 'CANCELLED', 'EXPIRED') NOT NULL DEFAULT 'PENDING',
+      executedAt DATETIME NULL,
+      resultRecordId VARCHAR(64) NULL,
+      expiresAt DATETIME NOT NULL,
+      createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_act_conv (conversationId),
+      INDEX idx_ai_act_tenant_status (tenantId, status)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ai_messages (
+      id VARCHAR(64) PRIMARY KEY,
+      conversationId VARCHAR(64) NOT NULL,
+      tenantId VARCHAR(64) NOT NULL,
+      sender ENUM('user', 'assistant', 'system') NOT NULL,
+      content MEDIUMTEXT NOT NULL,
+      actionPreviewId VARCHAR(64) NULL,
+      tokensUsed INT NULL,
+      createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_msg_conv (conversationId),
+      INDEX idx_ai_msg_tenant (tenantId)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ai_usage_logs (
+      id VARCHAR(64) PRIMARY KEY,
+      tenantId VARCHAR(64) NOT NULL,
+      userId VARCHAR(64) NOT NULL,
+      providerCode VARCHAR(32) NOT NULL,
+      modelName VARCHAR(100) NOT NULL,
+      promptTokens INT DEFAULT 0,
+      completionTokens INT DEFAULT 0,
+      totalTokens INT DEFAULT 0,
+      latencyMs INT DEFAULT 0,
+      status VARCHAR(20) NOT NULL,
+      errorMessage VARCHAR(255) NULL,
+      createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_usage_tenant (tenantId, createdAt)
+    )`
 ];
 
   for (const query of tableQueries) {

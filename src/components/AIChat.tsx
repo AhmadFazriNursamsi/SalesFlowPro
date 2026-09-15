@@ -1,44 +1,55 @@
-import React, { useState, useRef, useEffect } from 'react';
-
-type Message = {
-  id: string;
-  sender: 'user' | 'ai';
-  text: string;
-  timestamp: Date;
-};
-
-// --- API MOCK ---
-// TODO: Replace this function with a real API call later
-const fetchAIResponse = async (userMessage: string): Promise<string> => {
-  return new Promise((resolve) => {
-    setTimeout(() => {
-      const lowerMsg = userMessage.toLowerCase();
-      if (lowerMsg.includes('hello') || lowerMsg.includes('hi')) {
-        resolve('Hello there! How can I assist you with SalesFlow Pro today?');
-      } else if (lowerMsg.includes('help')) {
-        resolve('I can help you navigate your tasks, find projects, or check your schedule. Just let me know what you need!');
-      } else if (lowerMsg.includes('task')) {
-        resolve('You can view your tasks in the Tasks section. Would you like me to guide you there?');
-      } else {
-        resolve("I'm an AI assistant. This is a simulated response. Once connected to a real API, I will provide more intelligent answers based on your data!");
-      }
-    }, 1500); // Simulate network delay
-  });
-};
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { chatApi, ChatMessage, ChatActionPreview } from '../services/chatApi';
 
 export const AIChat: React.FC = () => {
+  const location = useLocation();
+  const navigate = useNavigate();
+
   const [isOpen, setIsOpen] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([
     {
-      id: '1',
-      sender: 'ai',
-      text: 'Hi! I am your AI Assistant. How can I help you today?',
-      timestamp: new Date(),
+      id: 'init-1',
+      sender: 'assistant',
+      content: 'Halo! Saya adalah SalesFlow Pro AI Assistant. Saya dapat membantu memeriksa jadwal follow-up, tugas hari ini, ringkasan pelanggan, atau menyiapkan draf aksi CRM untuk Anda.',
+      createdAt: new Date().toISOString(),
     }
   ]);
   const [inputValue, setInputValue] = useState('');
-  const [isTyping, setIsTyping] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [activeProviderName, setActiveProviderName] = useState<string>('AI Gateway');
+  const [actionResolvingId, setActionResolvingId] = useState<string | null>(null);
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Compute active page context from URL
+  const pageContext = useMemo(() => {
+    const path = location.pathname;
+    const parts = path.split('/').filter(Boolean);
+
+    if (parts[0] === 'customers' && parts[1]) {
+      return { entityType: 'CUSTOMER', entityId: parts[1], label: `Customer #${parts[1].substring(0, 8)}`, route: path };
+    }
+    if (parts[0] === 'projects' && parts[1]) {
+      return { entityType: 'PROJECT', entityId: parts[1], label: `Project #${parts[1].substring(0, 8)}`, route: path };
+    }
+    if (parts[0] === 'tasks') {
+      return { entityType: 'TASK', label: 'Halaman Tugas / Tasks', route: path };
+    }
+    if (parts[0] === 'follow-ups' || parts[0] === 'followups') {
+      return { entityType: 'FOLLOW_UP', label: 'Halaman Follow-ups', route: path };
+    }
+    if (parts[0] === 'visits') {
+      return { entityType: 'VISIT', label: 'Halaman Kunjungan / Visits', route: path };
+    }
+    if (parts[0] === 'dashboard') {
+      return { entityType: 'DASHBOARD', label: 'Sales Dashboard', route: path };
+    }
+    return { label: 'General CRM', route: path };
+  }, [location.pathname]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -48,34 +59,80 @@ export const AIChat: React.FC = () => {
     if (isOpen) {
       scrollToBottom();
     }
-  }, [messages, isOpen]);
+  }, [messages, isOpen, isLoading]);
 
-  const handleSendMessage = async () => {
-    if (!inputValue.trim()) return;
+  // Load existing conversation on open if not loaded
+  useEffect(() => {
+    if (isOpen && !conversationId) {
+      chatApi.getConversations().then(convs => {
+        if (convs.length > 0) {
+          const latest = convs[0];
+          setConversationId(latest.id);
+          chatApi.getConversationDetail(latest.id).then(detail => {
+            if (detail && detail.messages && detail.messages.length > 0) {
+              setMessages(detail.messages);
+            }
+          });
+        }
+      });
+      chatApi.getTenantAIProviders().then(res => {
+        if (res.success && res.providers.length > 0) {
+          const def = res.providers.find(p => p.isDefault) || res.providers[0];
+          setActiveProviderName(def.displayName || def.providerCode);
+        }
+      });
+    }
+  }, [isOpen]);
 
-    const newUserMsg: Message = {
-      id: Date.now().toString(),
+  const handleSendMessage = async (retryText?: string) => {
+    const textToSend = retryText || inputValue;
+    if (!textToSend.trim() || isLoading) return;
+
+    setErrorMessage(null);
+    const userMsg: ChatMessage = {
+      id: `client-${Date.now()}`,
       sender: 'user',
-      text: inputValue,
-      timestamp: new Date(),
+      content: textToSend.trim(),
+      createdAt: new Date().toISOString(),
     };
 
-    setMessages(prev => [...prev, newUserMsg]);
-    setInputValue('');
-    setIsTyping(true);
+    setMessages(prev => [...prev, userMsg]);
+    if (!retryText) setInputValue('');
+    setIsLoading(true);
 
-    // Call the API (currently mocked)
-    const aiResponseText = await fetchAIResponse(newUserMsg.text);
-
-    const newAiMsg: Message = {
-      id: (Date.now() + 1).toString(),
-      sender: 'ai',
-      text: aiResponseText,
-      timestamp: new Date(),
+    const activeCtx = {
+      entityType: pageContext.entityType,
+      entityId: pageContext.entityId,
+      route: pageContext.route
     };
 
-    setMessages(prev => [...prev, newAiMsg]);
-    setIsTyping(false);
+    const res = await chatApi.sendMessage(userMsg.content, conversationId || undefined, activeCtx);
+
+    setIsLoading(false);
+
+    if (!res.success) {
+      setErrorMessage(res.error || 'Terjadi kesalahan saat memproses jawaban AI.');
+      return;
+    }
+
+    if (res.conversationId && res.conversationId !== conversationId) {
+      setConversationId(res.conversationId);
+    }
+
+    if (res.providerCode) {
+      setActiveProviderName(res.modelName || res.providerCode);
+    }
+
+    const aiMsg: ChatMessage = {
+      id: res.messageId || `ai-${Date.now()}`,
+      sender: 'assistant',
+      content: res.reply,
+      actionPreview: res.actionPreview,
+      tokensUsed: res.tokensUsed?.totalTokens,
+      createdAt: new Date().toISOString(),
+    };
+
+    setMessages(prev => [...prev, aiMsg]);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -85,62 +142,269 @@ export const AIChat: React.FC = () => {
     }
   };
 
+  const handleConfirmAction = async (preview: ChatActionPreview, messageId: string) => {
+    setActionResolvingId(preview.id);
+    const res = await chatApi.confirmAction(preview.id);
+    setActionResolvingId(null);
+
+    if (res.success) {
+      setMessages(prev => prev.map(m => {
+        if (m.id === messageId && m.actionPreview) {
+          return {
+            ...m,
+            actionPreview: {
+              ...m.actionPreview,
+              status: 'CONFIRMED',
+              resultRecordId: res.recordId
+            }
+          };
+        }
+        return m;
+      }));
+    } else {
+      alert(`Gagal mengonfirmasi aksi: ${res.error || 'Terjadi kesalahan server'}`);
+    }
+  };
+
+  const handleCancelAction = async (preview: ChatActionPreview, messageId: string) => {
+    setActionResolvingId(preview.id);
+    const res = await chatApi.cancelAction(preview.id);
+    setActionResolvingId(null);
+
+    if (res.success) {
+      setMessages(prev => prev.map(m => {
+        if (m.id === messageId && m.actionPreview) {
+          return {
+            ...m,
+            actionPreview: {
+              ...m.actionPreview,
+              status: 'CANCELLED'
+            }
+          };
+        }
+        return m;
+      }));
+    }
+  };
+
+  const handleClearChat = async () => {
+    if (conversationId) {
+      await chatApi.deleteConversation(conversationId);
+    }
+    setConversationId(null);
+    setMessages([
+      {
+        id: `init-${Date.now()}`,
+        sender: 'assistant',
+        content: 'Percakapan baru telah dimulai. Apa yang bisa saya bantu terkait aktivitas sales Anda hari ini?',
+        createdAt: new Date().toISOString()
+      }
+    ]);
+    setErrorMessage(null);
+  };
+
   return (
     <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end font-['Inter',sans-serif]">
       {/* Chat Window */}
       {isOpen && (
-        <div className="w-[360px] h-[520px] bg-white rounded-2xl shadow-[0_10px_40px_rgba(0,0,0,0.12)] border border-slate-200 mb-4 flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-300">
+        <div className="w-[390px] max-w-[calc(100vw-32px)] h-[560px] max-h-[calc(100vh-100px)] bg-white rounded-2xl shadow-[0_12px_45px_rgba(0,0,0,0.18)] border border-slate-200 mb-4 flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-300">
+          
           {/* Header */}
-          <div className="bg-gradient-to-r from-indigo-600 to-[#4744e5] p-4 flex items-center justify-between text-white">
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center backdrop-blur-sm">
-                <span className="material-symbols-outlined text-[20px]">smart_toy</span>
+          <div className="bg-gradient-to-r from-indigo-700 via-indigo-600 to-[#4f46e5] px-4 py-3 text-white flex flex-col gap-1.5 shadow-sm">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center backdrop-blur-sm shadow-inner">
+                  <span className="material-symbols-outlined text-[19px]">smart_toy</span>
+                </div>
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-sm font-bold tracking-wide leading-tight">SalesFlow AI</h3>
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                  </div>
+                  <p className="text-[10px] text-indigo-100 font-medium">Model: {activeProviderName}</p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-sm font-bold tracking-wide">AI Assistant</h3>
-                <p className="text-[10px] text-indigo-100 font-medium">SalesFlow Pro Support</p>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={handleClearChat}
+                  title="Mulai Percakapan Baru"
+                  className="w-7 h-7 rounded-full hover:bg-white/20 flex items-center justify-center transition-colors text-indigo-100 hover:text-white"
+                >
+                  <span className="material-symbols-outlined text-[17px]">restart_alt</span>
+                </button>
+                <button 
+                  onClick={() => setIsOpen(false)}
+                  title="Tutup Chat"
+                  className="w-7 h-7 rounded-full hover:bg-white/20 flex items-center justify-center transition-colors"
+                >
+                  <span className="material-symbols-outlined text-[19px]">close</span>
+                </button>
               </div>
             </div>
-            <button 
-              onClick={() => setIsOpen(false)}
-              className="w-8 h-8 rounded-full hover:bg-white/20 flex items-center justify-center transition-colors"
-            >
-              <span className="material-symbols-outlined text-[20px]">close</span>
-            </button>
+
+            {/* Context Badge */}
+            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-black/15 rounded-lg text-[11px] text-indigo-50 border border-white/10 overflow-hidden">
+              <span className="material-symbols-outlined text-[13px] shrink-0 text-indigo-200">near_me</span>
+              <span className="truncate">Konteks: <strong className="font-semibold text-white">{pageContext.label}</strong></span>
+            </div>
           </div>
 
           {/* Messages Area */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/50">
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/60">
             {messages.map((msg) => (
               <div 
                 key={msg.id} 
-                className={`flex ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}
+                className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
               >
                 <div 
-                  className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm ${
+                  className={`max-w-[86%] rounded-2xl px-4 py-2.5 text-sm ${
                     msg.sender === 'user' 
-                      ? 'bg-indigo-600 text-white rounded-br-sm' 
-                      : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm shadow-sm'
+                      ? 'bg-indigo-600 text-white rounded-br-sm shadow-sm' 
+                      : 'bg-white border border-slate-200/90 text-slate-800 rounded-bl-sm shadow-sm'
                   }`}
                 >
-                  <p className="whitespace-pre-wrap">{msg.text}</p>
+                  <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+
+                  {/* Confirmation Card for Action Previews */}
+                  {msg.actionPreview && (
+                    <div className="mt-3 p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-2">
+                      <div className="flex items-center justify-between pb-1.5 border-b border-slate-200/80">
+                        <span className="font-bold text-slate-800 flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[15px] text-indigo-600">assignment</span>
+                          {msg.actionPreview.actionType === 'CREATE_FOLLOW_UP' && 'Usulan Follow-up'}
+                          {msg.actionPreview.actionType === 'CREATE_TASK' && 'Usulan Tugas Baru'}
+                          {msg.actionPreview.actionType === 'CREATE_VISIT' && 'Usulan Jadwal Kunjungan'}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wider ${
+                          msg.actionPreview.status === 'CONFIRMED'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : msg.actionPreview.status === 'CANCELLED'
+                            ? 'bg-slate-200 text-slate-600'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {msg.actionPreview.status}
+                        </span>
+                      </div>
+
+                      {/* Action Payload Details */}
+                      <div className="space-y-1 text-slate-600">
+                        {msg.actionPreview.payload.customerName && (
+                          <div className="flex items-center justify-between">
+                            <span>Pelanggan:</span>
+                            <span className="font-semibold text-slate-800">{msg.actionPreview.payload.customerName}</span>
+                          </div>
+                        )}
+                        {msg.actionPreview.payload.title && (
+                          <div className="flex items-center justify-between">
+                            <span>Topik/Judul:</span>
+                            <span className="font-medium text-slate-800">{msg.actionPreview.payload.title}</span>
+                          </div>
+                        )}
+                        {(msg.actionPreview.payload.followUpDate || msg.actionPreview.payload.dueDate || msg.actionPreview.payload.planDate) && (
+                          <div className="flex items-center justify-between">
+                            <span>Tanggal:</span>
+                            <span className="font-mono text-indigo-700">
+                              {msg.actionPreview.payload.followUpDate || msg.actionPreview.payload.dueDate || msg.actionPreview.payload.planDate}
+                            </span>
+                          </div>
+                        )}
+                        {msg.actionPreview.payload.priority && (
+                          <div className="flex items-center justify-between">
+                            <span>Prioritas:</span>
+                            <span className="font-semibold text-slate-700">{msg.actionPreview.payload.priority}</span>
+                          </div>
+                        )}
+                        {msg.actionPreview.payload.purpose && (
+                          <div className="text-slate-700 italic">
+                            "{msg.actionPreview.payload.purpose}"
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Interactive Buttons */}
+                      {msg.actionPreview.status === 'PENDING' && (
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            disabled={actionResolvingId === msg.actionPreview.id}
+                            onClick={() => handleConfirmAction(msg.actionPreview!, msg.id)}
+                            className="flex-1 py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center justify-center gap-1 transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">check</span>
+                            Konfirmasi & Simpan
+                          </button>
+                          <button
+                            disabled={actionResolvingId === msg.actionPreview.id}
+                            onClick={() => handleCancelAction(msg.actionPreview!, msg.id)}
+                            className="py-1.5 px-2.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded-lg font-medium transition-colors"
+                          >
+                            Batalkan
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Success link to record */}
+                      {msg.actionPreview.status === 'CONFIRMED' && msg.actionPreview.resultRecordId && (
+                        <div className="pt-1 flex items-center justify-between text-emerald-700 font-medium">
+                          <span className="flex items-center gap-1 text-[11px]">
+                            <span className="material-symbols-outlined text-[14px]">check_circle</span>
+                            Tersimpan di CRM!
+                          </span>
+                          <button
+                            onClick={() => {
+                              if (msg.actionPreview?.actionType === 'CREATE_FOLLOW_UP') navigate('/follow-ups');
+                              else if (msg.actionPreview?.actionType === 'CREATE_TASK') navigate('/tasks');
+                              else if (msg.actionPreview?.actionType === 'CREATE_VISIT') navigate('/visits');
+                              setIsOpen(false);
+                            }}
+                            className="text-[11px] underline hover:text-emerald-900 font-semibold"
+                          >
+                            Buka Record &rarr;
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <span className={`text-[9px] mt-1.5 block font-medium ${msg.sender === 'user' ? 'text-indigo-200 text-right' : 'text-slate-400'}`}>
-                    {msg.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </span>
                 </div>
               </div>
             ))}
             
-            {/* Typing Indicator */}
-            {isTyping && (
+            {/* Loading Indicator */}
+            {isLoading && (
               <div className="flex justify-start">
-                <div className="bg-white border border-slate-200 rounded-2xl rounded-bl-sm px-4 py-3 shadow-sm flex gap-1.5 items-center">
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce [animation-delay:-0.3s]"></div>
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce [animation-delay:-0.15s]"></div>
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce"></div>
+                <div className="bg-white border border-slate-200 rounded-2xl rounded-bl-sm px-4 py-3 shadow-sm flex items-center gap-2 text-xs text-slate-500 font-medium">
+                  <div className="flex gap-1 items-center">
+                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.3s]"></div>
+                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce [animation-delay:-0.15s]"></div>
+                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce"></div>
+                  </div>
+                  <span>Sedang memproses data CRM...</span>
                 </div>
               </div>
             )}
+
+            {/* Error Banner with Retry */}
+            {errorMessage && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[16px] text-rose-600 shrink-0">error</span>
+                  <span>{errorMessage}</span>
+                </div>
+                <button
+                  onClick={() => {
+                    const lastUserMsg = [...messages].reverse().find(m => m.sender === 'user');
+                    if (lastUserMsg) handleSendMessage(lastUserMsg.content);
+                  }}
+                  className="shrink-0 text-indigo-700 underline font-semibold hover:text-indigo-900"
+                >
+                  Coba Lagi
+                </button>
+              </div>
+            )}
+
             <div ref={messagesEndRef} />
           </div>
 
@@ -151,15 +415,15 @@ export const AIChat: React.FC = () => {
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Ask me anything..."
-                className="flex-1 bg-transparent text-sm max-h-32 outline-none resize-none py-1.5 px-2"
+                placeholder="Tanya jadwal, follow-up, customer, atau buat task..."
+                className="flex-1 bg-transparent text-sm max-h-28 outline-none resize-none py-1.5 px-2 text-slate-800 placeholder-slate-400"
                 rows={1}
                 style={{ minHeight: '36px' }}
               />
               <button
-                onClick={handleSendMessage}
-                disabled={!inputValue.trim() || isTyping}
-                className="w-9 h-9 shrink-0 rounded-lg bg-indigo-600 text-white flex items-center justify-center hover:bg-indigo-700 disabled:opacity-50 disabled:hover:bg-indigo-600 transition-colors"
+                onClick={() => handleSendMessage()}
+                disabled={!inputValue.trim() || isLoading}
+                className="w-9 h-9 shrink-0 rounded-lg bg-indigo-600 text-white flex items-center justify-center hover:bg-indigo-700 disabled:opacity-40 disabled:hover:bg-indigo-600 transition-colors shadow-sm"
               >
                 <span className="material-symbols-outlined text-[18px]">send</span>
               </button>
