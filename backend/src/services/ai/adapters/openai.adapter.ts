@@ -1,15 +1,16 @@
-import { AIProviderAdapter, AIRequest, AIResponse, AIToolCall } from '../types';
+import { AIProviderAdapter, AIRequest, AIResponse, AIToolCall, AIProviderError } from '../types';
+import { getDefaultModel } from '../modelCatalog';
 
 export class OpenAIAdapter implements AIProviderAdapter {
   readonly providerCode = 'OPENAI' as const;
 
   async generateResponse(input: AIRequest, apiKey: string): Promise<AIResponse> {
     if (!apiKey) {
-      throw new Error('OPENAI_API_KEY_REQUIRED');
+      throw new AIProviderError('OPENAI_API_KEY_REQUIRED: API Key OpenAI belum dikonfigurasi.', 'PROVIDER_NOT_CONFIGURED', 400);
     }
 
     const endpoint = input.endpoint || 'https://api.openai.com/v1';
-    const model = input.modelName || 'gpt-4o-mini';
+    const model = input.modelName || getDefaultModel('OPENAI');
     const url = `${endpoint.replace(/\/+$/, '')}/chat/completions`;
 
     const messages: any[] = [];
@@ -77,7 +78,19 @@ export class OpenAIAdapter implements AIProviderAdapter {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        throw new Error(`OPENAI_API_ERROR: HTTP ${res.status} - ${errText.substring(0, 200)}`);
+        if (res.status === 404 || errText.includes('model_not_found')) {
+          throw new AIProviderError(`Model AI yang dipilih ('${model}') tidak ditemukan untuk provider OpenAI (HTTP 404).`, 'PROVIDER_MODEL_NOT_FOUND', 404);
+        }
+        if (res.status === 401 || res.status === 403 || errText.includes('invalid_api_key')) {
+          throw new AIProviderError('Kredensial atau API key provider OpenAI tidak valid atau tidak memiliki izin akses (HTTP 401/403).', 'PROVIDER_INVALID_KEY', 401);
+        }
+        if (res.status === 429) {
+          throw new AIProviderError('Batas kuota atau rate limit provider OpenAI telah terlampaui (HTTP 429).', 'PROVIDER_RATE_LIMITED', 429);
+        }
+        if (res.status >= 500) {
+          throw new AIProviderError('Layanan OpenAI saat ini sedang tidak tersedia atau mengalami gangguan (HTTP 500/503).', 'PROVIDER_UNAVAILABLE', 503);
+        }
+        throw new AIProviderError(`Gagal berkomunikasi dengan provider OpenAI (HTTP ${res.status}).`, 'PROVIDER_ERROR', res.status);
       }
 
       const data = await res.json() as any;

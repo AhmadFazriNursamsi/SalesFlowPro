@@ -8,12 +8,14 @@ import {
   AIResponse,
   AIMessage,
   AIExecutionContext,
-  AIToolCall
+  AIToolCall,
+  AIProviderError
 } from './types';
 import { GeminiAdapter } from './adapters/gemini.adapter';
 import { OpenAIAdapter } from './adapters/openai.adapter';
 import { AnthropicAdapter } from './adapters/anthropic.adapter';
 import { CRM_TOOL_DEFINITIONS, executeCRMTool, CRMToolResult } from './crmTools';
+import { validateModelSupport } from './modelCatalog';
 
 export class AIGatewayService {
   private static adapters: Map<string, AIProviderAdapter> = new Map<string, AIProviderAdapter>([
@@ -87,7 +89,7 @@ export class AIGatewayService {
       return envKey.trim();
     }
 
-    throw new Error('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.');
+    throw new AIProviderError('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.', 'PROVIDER_NOT_CONFIGURED', 400);
   }
 
   /**
@@ -131,7 +133,7 @@ export class AIGatewayService {
       return platRows[0];
     }
 
-    throw new Error('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.');
+    throw new AIProviderError('PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.', 'PROVIDER_NOT_CONFIGURED', 400);
   }
 
   /**
@@ -166,7 +168,24 @@ export class AIGatewayService {
     const adapter = this.adapters.get(providerCode);
 
     if (!adapter) {
-      throw new Error(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`);
+      throw new AIProviderError(`PROVIDER_NOT_CONFIGURED: Layanan AI belum dikonfigurasi oleh administrator sistem.`, 'PROVIDER_NOT_CONFIGURED', 400);
+    }
+
+    // Validate model compatibility against catalog
+    const modelValidation = validateModelSupport(providerCode, providerConfig.modelName);
+    if (!modelValidation.isValid) {
+      const err = new AIProviderError(
+        modelValidation.error || `Model AI yang dipilih ('${providerConfig.modelName}') tidak tersedia atau tidak kompatibel dengan provider.`,
+        'PROVIDER_MODEL_NOT_FOUND',
+        404
+      );
+      // Log failure in ai_usage_logs
+      await pool.query(
+        `INSERT INTO ai_usage_logs (id, tenantId, userId, providerCode, modelName, latencyMs, status, errorMessage)
+         VALUES (UUID(), ?, ?, ?, ?, ?, 'FAILED', ?)`,
+        [context.tenantId, context.userId, providerCode, providerConfig.modelName, Date.now() - startTime, err.message.substring(0, 250)]
+      ).catch(() => {});
+      throw err;
     }
 
     // Verify API Key in database secrets or server environment (strictly decrypted in memory)

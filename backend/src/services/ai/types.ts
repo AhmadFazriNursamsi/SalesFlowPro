@@ -74,3 +74,17 @@ export interface AIExecutionContext {
   userDataScope: string;
   isPlatformUser?: boolean;
 }
+
+export class AIProviderError extends Error {
+  code: string;
+  statusCode: number;
+
+  constructor(message: string, code: string, statusCode: number = 500) {
+    super(message);
+    this.name = 'AIProviderError';
+    this.code = code;
+    this.statusCode = statusCode;
+    Object.setPrototypeOf(this, AIProviderError.prototype);
+  }
+}
+

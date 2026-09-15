@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { pool } from '../db';
 import { AIGatewayService } from '../services/ai/aiGateway.service';
-import { AIExecutionContext, AIMessage } from '../services/ai/types';
+import { AIExecutionContext, AIMessage, AIProviderError } from '../services/ai/types';
 import { logAudit } from '../utils/audit';
 
 export const chatRoutes = Router();
@@ -186,10 +186,26 @@ chatRoutes.post('/messages', async (req: any, res: any) => {
       tokensUsed: gatewayResult.tokensUsed
     });
   } catch (err: any) {
-    console.error('[Chat API] Error processing chat message:', err);
+    console.error('[Chat API] Error processing chat message:', err.message || err);
+    if (err instanceof AIProviderError || (err.code && String(err.code).startsWith('PROVIDER_'))) {
+      const statusCode = err.statusCode || (
+        err.code === 'PROVIDER_MODEL_NOT_FOUND' ? 404 :
+        err.code === 'PROVIDER_INVALID_KEY' ? 401 :
+        err.code === 'PROVIDER_RATE_LIMITED' ? 429 :
+        err.code === 'PROVIDER_NOT_CONFIGURED' ? 400 :
+        err.code === 'PROVIDER_TIMEOUT' ? 504 : 500
+      );
+      return res.status(statusCode).json({
+        success: false,
+        error: err.message,
+        code: err.code
+      });
+    }
+
     res.status(500).json({
-      error: err.message || 'Gagal memproses pesan AI. Silakan coba sesaat lagi.',
-      code: err.message?.includes('PROVIDER_KEY') ? 'PROVIDER_KEY_MISSING' : 'CHAT_PROCESSING_FAILED'
+      success: false,
+      error: 'Gagal memproses pesan AI. Silakan coba sesaat lagi.',
+      code: 'CHAT_PROCESSING_FAILED'
     });
   } finally {
     connection.release();

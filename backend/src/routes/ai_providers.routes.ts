@@ -3,6 +3,7 @@ import { pool } from '../db';
 import { logAudit } from '../utils/audit';
 import { hasProviderApiKey, getProviderApiKey } from '../env';
 import { encryptAiSecret, decryptAiSecret, generateMaskedApiKey } from '../utils/aiEncryption';
+import { getProviderModels, validateModelSupport, getModelDefinition, getDefaultModel } from '../services/ai/modelCatalog';
 
 export const aiProvidersRoutes = Router();
 
@@ -137,6 +138,18 @@ function validateSafeEndpoint(endpoint?: string | null): boolean {
 // SUPER ADMIN: Platform Provider Management (tenantId IS NULL)
 // ---------------------------------------------------------------------------
 
+// 0. GET /api/master-data/ai-providers/models/:providerCode - List supported & catalog models
+aiProvidersRoutes.get('/models/:providerCode', (req: any, res: any) => {
+  const { providerCode } = req.params;
+  const models = getProviderModels(providerCode);
+  res.json({
+    success: true,
+    providerCode: String(providerCode).toUpperCase(),
+    defaultModel: getDefaultModel(providerCode),
+    models
+  });
+});
+
 // 1. GET /api/master-data/ai-providers/platform
 aiProvidersRoutes.get('/platform', async (req: any, res: any) => {
   const actorRole = req.userRoleCode || req.userRole;
@@ -177,12 +190,20 @@ aiProvidersRoutes.get('/platform', async (req: any, res: any) => {
         }
       }
 
+      const modelDef = getModelDefinition(r.providerCode, r.modelName);
+      const isDeprecated = modelDef ? modelDef.status === 'DEPRECATED' : (r.providerCode === 'GEMINI' && (r.modelName.includes('1.5') || r.modelName.includes('2.5')));
+      const deprecationNotice = modelDef?.deprecationNotice || (isDeprecated ? `Model '${r.modelName}' tidak lagi didukung oleh provider.` : null);
+      const recommendedModel = modelDef?.recommendedAlternative || (isDeprecated ? getDefaultModel(r.providerCode) : null);
+
       return {
         ...r,
         enabled: Boolean(r.enabled),
         isDefault: Boolean(r.isDefault),
         configured: isConfigured,
         maskedApiKey: maskedKey,
+        isDeprecated,
+        deprecationNotice,
+        recommendedModel,
         capabilities: typeof r.capabilities === 'string' ? JSON.parse(r.capabilities) : (r.capabilities || {}),
         parameters: typeof r.parameters === 'string' ? JSON.parse(r.parameters) : (r.parameters || {})
       };
@@ -211,6 +232,16 @@ aiProvidersRoutes.post('/platform', async (req: any, res: any) => {
   const normalizedCode = String(providerCode).toUpperCase().trim();
   if (!['GEMINI', 'OPENAI', 'ANTHROPIC'].includes(normalizedCode)) {
     return res.status(400).json({ error: 'Unsupported providerCode. Allowed: GEMINI, OPENAI, ANTHROPIC.' });
+  }
+
+  // Model validation against catalog
+  const modelValidation = validateModelSupport(normalizedCode, String(modelName).trim());
+  if (!modelValidation.isValid) {
+    return res.status(400).json({
+      error: modelValidation.error || `Model '${modelName}' tidak didukung atau telah dihentikan oleh provider.`,
+      code: modelValidation.isDeprecated ? 'MODEL_DEPRECATED' : 'INVALID_MODEL',
+      recommendation: modelValidation.recommendation
+    });
   }
 
   // SSRF check
@@ -331,6 +362,21 @@ aiProvidersRoutes.put('/platform/:id', async (req: any, res: any) => {
     }
 
     const row = existing[0];
+    const newModelName = modelName !== undefined ? String(modelName).trim() : row.modelName;
+
+    // Validate model if changed
+    if (modelName !== undefined) {
+      const modelValidation = validateModelSupport(row.providerCode, newModelName);
+      if (!modelValidation.isValid) {
+        await connection.rollback();
+        return res.status(400).json({
+          error: modelValidation.error || `Model '${newModelName}' tidak didukung atau telah dihentikan oleh provider.`,
+          code: modelValidation.isDeprecated ? 'MODEL_DEPRECATED' : 'INVALID_MODEL',
+          recommendation: modelValidation.recommendation
+        });
+      }
+    }
+
     const newDefault = isDefault !== undefined ? (isDefault ? 1 : 0) : row.isDefault;
 
     if (newDefault === 1) {
@@ -457,6 +503,11 @@ aiProvidersRoutes.get('/tenant', async (req: any, res: any) => {
         maskedKey = null; // Strictly do not expose platform key prefix across tenants
       }
 
+      const modelDef = getModelDefinition(pr.providerCode, pr.modelName);
+      const isDeprecated = modelDef ? modelDef.status === 'DEPRECATED' : (pr.providerCode === 'GEMINI' && (pr.modelName.includes('1.5') || pr.modelName.includes('2.5')));
+      const deprecationNotice = modelDef?.deprecationNotice || (isDeprecated ? `Model '${pr.modelName}' tidak lagi didukung oleh provider.` : null);
+      const recommendedModel = modelDef?.recommendedAlternative || (isDeprecated ? getDefaultModel(pr.providerCode) : null);
+
       return {
         providerCode: pr.providerCode,
         displayName: pr.displayName,
@@ -465,6 +516,9 @@ aiProvidersRoutes.get('/tenant', async (req: any, res: any) => {
         configured: isConfigured,
         maskedApiKey: maskedKey,
         hasCustomKey: Boolean(tPrefix),
+        isDeprecated,
+        deprecationNotice,
+        recommendedModel,
         capabilities: typeof pr.capabilities === 'string' ? JSON.parse(pr.capabilities) : (pr.capabilities || {})
       };
     });

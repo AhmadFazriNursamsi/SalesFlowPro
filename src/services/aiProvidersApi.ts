@@ -9,6 +9,21 @@ const getAuthHeaders = () => {
   return headers;
 };
 
+export interface AIModelInfo {
+  modelName: string;
+  displayName: string;
+  providerCode: string;
+  status: 'ACTIVE' | 'DEPRECATED' | 'PREVIEW';
+  isDefault?: boolean;
+  supportsVision: boolean;
+  supportsToolCalling: boolean;
+  supportsStreaming: boolean;
+  contextWindow?: number;
+  description: string;
+  deprecationNotice?: string;
+  recommendedAlternative?: string;
+}
+
 export interface AIProviderConfig {
   id: string;
   tenantId?: string | null;
@@ -20,6 +35,9 @@ export interface AIProviderConfig {
   isDefault: boolean;
   configured?: boolean;
   maskedApiKey?: string | null;
+  isDeprecated?: boolean;
+  deprecationNotice?: string | null;
+  recommendedModel?: string | null;
   sortOrder: number;
   capabilities: {
     vision?: boolean;
@@ -45,6 +63,9 @@ export interface TenantAIProviderOption {
   configured?: boolean;
   maskedApiKey?: string | null;
   hasCustomKey?: boolean;
+  isDeprecated?: boolean;
+  deprecationNotice?: string | null;
+  recommendedModel?: string | null;
   capabilities: Record<string, any>;
 }
 
@@ -147,5 +168,19 @@ export const aiProvidersApi = {
       throw new Error(data.error || `Failed to revoke API key (HTTP ${res.status})`);
     }
     return data;
+  },
+
+  // Get catalog models for a provider
+  getProviderModels: async (providerCode: string): Promise<AIModelInfo[]> => {
+    try {
+      const res = await fetch(`${API_BASE}/master-data/ai-providers/models/${encodeURIComponent(providerCode)}`, {
+        headers: getAuthHeaders()
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return data.models || [];
+    } catch {
+      return [];
+    }
   }
 };

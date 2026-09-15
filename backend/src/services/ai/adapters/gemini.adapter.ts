@@ -1,15 +1,16 @@
-import { AIProviderAdapter, AIRequest, AIResponse, AIToolCall } from '../types';
+import { AIProviderAdapter, AIRequest, AIResponse, AIToolCall, AIProviderError } from '../types';
+import { getDefaultModel } from '../modelCatalog';
 
 export class GeminiAdapter implements AIProviderAdapter {
   readonly providerCode = 'GEMINI' as const;
 
   async generateResponse(input: AIRequest, apiKey: string): Promise<AIResponse> {
     if (!apiKey) {
-      throw new Error('GEMINI_API_KEY_REQUIRED');
+      throw new AIProviderError('GEMINI_API_KEY_REQUIRED: API Key Gemini belum dikonfigurasi.', 'PROVIDER_NOT_CONFIGURED', 400);
     }
 
     const endpoint = input.endpoint || 'https://generativelanguage.googleapis.com';
-    const model = input.modelName || 'gemini-1.5-flash';
+    const model = input.modelName || getDefaultModel('GEMINI');
     const url = `${endpoint.replace(/\/+$/, '')}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     // Build Gemini contents payload
@@ -84,7 +85,39 @@ export class GeminiAdapter implements AIProviderAdapter {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        throw new Error(`GEMINI_API_ERROR: HTTP ${res.status} - ${errText.substring(0, 200)}`);
+        if (res.status === 404 || errText.includes('not found') || errText.includes('NOT_FOUND')) {
+          throw new AIProviderError(
+            `Model AI yang dipilih ('${model}') tidak ditemukan atau tidak tersedia untuk provider Gemini (HTTP 404). Silakan perbarui ke 'gemini-3.6-flash' di Master Data AI Provider.`,
+            'PROVIDER_MODEL_NOT_FOUND',
+            404
+          );
+        }
+        if (res.status === 400 || res.status === 401 || res.status === 403 || errText.includes('API_KEY_INVALID') || errText.includes('PERMISSION_DENIED')) {
+          throw new AIProviderError(
+            'Kredensial atau API key provider Gemini tidak valid atau tidak memiliki izin akses (HTTP 401/403).',
+            'PROVIDER_INVALID_KEY',
+            401
+          );
+        }
+        if (res.status === 429 || errText.includes('RESOURCE_EXHAUSTED')) {
+          throw new AIProviderError(
+            'Batas kuota atau rate limit provider Gemini telah terlampaui (HTTP 429). Silakan coba beberapa saat lagi.',
+            'PROVIDER_RATE_LIMITED',
+            429
+          );
+        }
+        if (res.status >= 500) {
+          throw new AIProviderError(
+            'Layanan Google Generative Language saat ini sedang tidak tersedia atau mengalami gangguan (HTTP 500/503).',
+            'PROVIDER_UNAVAILABLE',
+            503
+          );
+        }
+        throw new AIProviderError(
+          `Gagal berkomunikasi dengan provider Gemini (HTTP ${res.status}).`,
+          'PROVIDER_ERROR',
+          res.status
+        );
       }
 
       const data = await res.json() as any;
@@ -120,6 +153,22 @@ export class GeminiAdapter implements AIProviderAdapter {
         } : undefined,
         finishReason
       };
+    } catch (err: any) {
+      if (err instanceof AIProviderError) {
+        throw err;
+      }
+      if (err.name === 'AbortError') {
+        throw new AIProviderError(
+          'Permintaan ke provider Gemini melebihi batas waktu (timeout).',
+          'PROVIDER_TIMEOUT',
+          504
+        );
+      }
+      throw new AIProviderError(
+        'Gagal berkomunikasi dengan provider Gemini.',
+        'PROVIDER_UNAVAILABLE',
+        503
+      );
     } finally {
       clearTimeout(timeout);
     }

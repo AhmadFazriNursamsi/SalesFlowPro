@@ -162,8 +162,8 @@ export async function migrateAiProviderMasterData() {
       {
         id: 'AIP-PLAT-GEMINI',
         providerCode: 'GEMINI',
-        displayName: 'Google Gemini 1.5 Flash',
-        modelName: 'gemini-1.5-flash',
+        displayName: 'Google Gemini 3.6 Flash',
+        modelName: 'gemini-3.6-flash',
         endpoint: 'https://generativelanguage.googleapis.com',
         enabled: 1,
         isDefault: 1,

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { aiProvidersApi, AIProviderConfig, TenantAIProviderOption } from '../../services/aiProvidersApi';
+import { aiProvidersApi, AIProviderConfig, TenantAIProviderOption, AIModelInfo } from '../../services/aiProvidersApi';
 
 interface AIProviderSettingsPageProps {
   mode?: 'platform' | 'tenant' | 'auto';
@@ -23,6 +23,8 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
   const [platformProviders, setPlatformProviders] = useState<AIProviderConfig[]>([]);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editingProvider, setEditingProvider] = useState<AIProviderConfig | null>(null);
+  const [availableModels, setAvailableModels] = useState<AIModelInfo[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
 
   // Tenant State
   const [tenantProviders, setTenantProviders] = useState<TenantAIProviderOption[]>([]);
@@ -109,6 +111,32 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
     setCapTools(provider.capabilities?.functionCalling !== false);
     setCapStreaming(provider.capabilities?.streaming !== false);
     setShowEditModal(true);
+
+    // Fetch catalog models for this provider
+    setIsLoadingModels(true);
+    aiProvidersApi.getProviderModels(provider.providerCode)
+      .then(models => setAvailableModels(models))
+      .catch(() => setAvailableModels([]))
+      .finally(() => setIsLoadingModels(false));
+  };
+
+  const handleQuickMigrateModel = async (provider: AIProviderConfig) => {
+    const targetModel = provider.recommendedModel || (provider.providerCode === 'GEMINI' ? 'gemini-3.6-flash' : 'gpt-4o-mini');
+    const targetDisplay = provider.providerCode === 'GEMINI' ? 'Google Gemini 3.6 Flash' : 'OpenAI GPT-4o-mini';
+    setSavingId(provider.id);
+    setError(null);
+    try {
+      await aiProvidersApi.updatePlatformProvider(provider.id, {
+        modelName: targetModel,
+        displayName: targetDisplay
+      });
+      setSuccessMsg(`Model untuk ${provider.displayName} berhasil dimigrasikan ke ${targetModel}.`);
+      await loadData();
+    } catch (err: any) {
+      setError(err.message || 'Gagal memigrasikan model.');
+    } finally {
+      setSavingId(null);
+    }
   };
 
   const handleSavePlatformProvider = async (e: React.FormEvent) => {
@@ -338,8 +366,40 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                   <div className="space-y-2.5 text-sm border-t border-slate-100 pt-3">
                     <div className="flex items-center justify-between">
                       <span className="text-slate-500">Model:</span>
-                      <span className="font-mono font-medium text-slate-800">{prov.modelName}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-medium text-slate-800">{prov.modelName}</span>
+                        {prov.isDeprecated ? (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200" title={prov.deprecationNotice || 'Model telah dihentikan oleh provider (HTTP 404)'}>
+                            <span className="material-symbols-outlined text-[12px]">warning</span>
+                            Deprecated
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Active
+                          </span>
+                        )}
+                      </div>
                     </div>
+
+                    {prov.isDeprecated && (
+                      <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-1.5">
+                          <span className="material-symbols-outlined text-[16px] text-rose-600 mt-0.5">error</span>
+                          <div>
+                            <div className="font-semibold">Model Tidak Lagi Tersedia (HTTP 404)</div>
+                            <div className="text-[11px] text-rose-700">{prov.deprecationNotice || 'Model ini telah dihentikan oleh Google dan memicu HTTP 404.'}</div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickMigrateModel(prov)}
+                          disabled={savingId !== null}
+                          className="shrink-0 px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white font-medium rounded text-[11px] flex items-center gap-1 shadow-sm transition"
+                        >
+                          Migrasi ke {prov.recommendedModel || '3.6-flash'}
+                        </button>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <span className="text-slate-500">Endpoint:</span>
                       <span className="text-xs font-mono text-slate-600 truncate max-w-[180px]" title={prov.endpoint || 'Default SDK'}>
@@ -480,9 +540,16 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                   </div>
 
                   <div className="space-y-2 text-sm border-t border-slate-100 pt-3">
-                    <div className="flex justify-between">
+                    <div className="flex justify-between items-center">
                       <span className="text-slate-500">Model Default:</span>
-                      <span className="font-mono font-medium text-slate-800">{topt.modelName}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-medium text-slate-800">{topt.modelName}</span>
+                        {topt.isDeprecated && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200" title={topt.deprecationNotice || 'Model telah dihentikan oleh provider'}>
+                            Deprecated
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="flex justify-between items-center">
                       <span className="text-slate-500">Status API Key:</span>
@@ -601,14 +668,69 @@ export const AIProviderSettingsPage: React.FC<AIProviderSettingsPageProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Model (Model Name)</label>
-                  <input
-                    type="text"
-                    required
-                    value={modelName}
-                    onChange={(e) => setModelName(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                  />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-slate-700">Nama Model (Model Name)</label>
+                    {availableModels.length > 0 && (
+                      <span className="text-[11px] text-slate-500">
+                        {isLoadingModels ? 'Memuat katalog...' : 'Katalog Model Tersedia'}
+                      </span>
+                    )}
+                  </div>
+                  
+                  {availableModels.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <select
+                        value={modelName}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setModelName(val);
+                          const matched = availableModels.find(m => m.modelName === val);
+                          if (matched && editingProvider?.providerCode === 'GEMINI') {
+                            setDisplayName(`Google ${matched.displayName.replace(' (Recommended)', '')}`);
+                          }
+                        }}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white"
+                      >
+                        {availableModels.map((m) => (
+                          <option key={m.modelName} value={m.modelName} disabled={m.status === 'DEPRECATED'}>
+                            {m.displayName} ({m.modelName}) {m.status === 'DEPRECATED' ? '— [DEPRECATED / 404]' : m.status === 'PREVIEW' ? '— [PREVIEW]' : '— [ACTIVE]'}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                        <span>Model aktif:</span>
+                        <code className="font-mono font-semibold bg-slate-100 px-1 py-0.5 rounded text-slate-800">{modelName}</code>
+                      </div>
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      value={modelName}
+                      onChange={(e) => setModelName(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                    />
+                  )}
+
+                  {/* Deprecation warning banner */}
+                  {(modelName.includes('1.5') || modelName.includes('2.5') || availableModels.find(m => m.modelName === modelName)?.status === 'DEPRECATED') && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px] text-rose-600">warning</span>
+                        <span>Model '{modelName}' telah ditarik Google (HTTP 404).</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelName('gemini-3.6-flash');
+                          setDisplayName('Google Gemini 3.6 Flash');
+                        }}
+                        className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded font-medium text-[11px] shrink-0"
+                      >
+                        Ganti ke gemini-3.6-flash
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
