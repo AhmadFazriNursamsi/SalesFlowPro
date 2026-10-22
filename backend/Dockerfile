@@ -14,6 +14,9 @@ RUN npx tsc
 FROM node:24.18.0-alpine AS production
 WORKDIR /app
 
+# Ensure persistent storage directories exist for avatars and evidence
+RUN mkdir -p /app/storage/avatars /app/storage/evidence
+
 # Copy only production artifacts
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/node_modules ./node_modules

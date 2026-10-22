@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { usersApi } from '../../services/usersApi';
 import { User, Tenant, UserRole } from '../../types';
@@ -15,6 +15,16 @@ export const TenantUsersPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('ALL');
   const [roleOptions, setRoleOptions] = useState<{id: string, name: string}[]>([]);
+
+  const deduplicatedRoleOptions = useMemo(() => {
+    const seen = new Set<string>();
+    return roleOptions.filter((r) => {
+      const key = (r.name || '').trim().toLowerCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [roleOptions]);
 
   useEffect(() => {
     fetch('/api/roles/assignable', {
@@ -247,7 +257,7 @@ export const TenantUsersPage: React.FC = () => {
               className="border border-[#E1E1E1] rounded-lg text-xs px-2.5 py-1.5 bg-white text-[#1a1c1c] focus:outline-none focus:border-[#4744e5]"
             >
               <option value="ALL">All Roles</option>
-              {roleOptions.map(r => (
+              {deduplicatedRoleOptions.map(r => (
                 <option key={r.id} value={r.id}>{r.name}</option>
               ))}
             </select>

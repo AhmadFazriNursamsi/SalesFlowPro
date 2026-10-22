@@ -4,51 +4,75 @@ import { validateTargetTenant } from '../utils/scope';
 
 export const rolesRoutes = Router();
 
-const getAssignableRoles = async (pool: any, actorRoleId: string, actorTenantId?: string | null, targetTenantId?: string | null) => {
+export const getAssignableRolesForTenant = async (
+  pool: any,
+  actorRoleId: string,
+  actorTenantId?: string | null,
+  targetTenantId?: string | null
+): Promise<string[]> => {
   try {
-    // 0. Super Admin has full privilege to assign any tenant role
-    if (actorRoleId === 'SUPER_ADMIN') {
-      const tenantToQuery = targetTenantId || actorTenantId;
-      if (tenantToQuery) {
-        const [tenantRoleRows]: any = await pool.query(
-          "SELECT id FROM roles WHERE tenantId = ? AND scope = 'TENANT'",
-          [tenantToQuery]
-        );
-        return tenantRoleRows.map((r: any) => r.id);
+    const targetTenant = targetTenantId || actorTenantId;
+    if (!targetTenant) return [];
+
+    const isSuperAdmin = actorRoleId === 'SUPER_ADMIN';
+
+    if (!isSuperAdmin) {
+      if (!actorTenantId || actorTenantId !== targetTenant) {
+        return []; // Cross-tenant assignment forbidden
       }
-      const [allTenantRoles]: any = await pool.query("SELECT id FROM roles WHERE scope = 'TENANT'");
-      return allTenantRoles.map((r: any) => r.id);
+
+      // Check actor permissions directly from role_permissions
+      const [permRows]: any = await pool.query(
+        'SELECT permission FROM role_permissions WHERE roleId = ?',
+        [actorRoleId]
+      );
+      const permissions = permRows.map((p: any) => p.permission);
+
+      const canManage =
+        permissions.includes('ALL') ||
+        permissions.includes('MANAGE_ROLES') ||
+        permissions.includes('MANAGE_USERS') ||
+        actorRoleId === 'TENANT_ADMIN' ||
+        actorRoleId.endsWith('TENANT_ADMIN');
+
+      if (!canManage) return [];
     }
 
-    // 1. Direct match on role_assignment_policies
-    const [rows]: any = await pool.query('SELECT assignableRoleId as roleId FROM role_assignment_policies WHERE assignerRoleId = ?', [actorRoleId]);
-    let assignableIds = rows.map((r: any) => r.roleId);
+    // Candidate tenant-scoped roles belonging strictly to the target tenant (plus SYSTEM TENANT_ADMIN for seed tenant TEN-00001)
+    const [candidateRoles]: any = await pool.query(
+      "SELECT id, code, name, scope, tenantId FROM roles WHERE (tenantId = ? OR (id = 'TENANT_ADMIN' AND tenantId = 'SYSTEM' AND ? = 'TEN-00001')) AND scope = 'TENANT'",
+      [targetTenant, targetTenant]
+    );
 
-    // 2. If actor is Tenant Admin (or has MANAGE_ROLES / MANAGE_USERS capability in tenant), they can assign all TENANT scoped roles in their tenant
-    // We get their permissions first
-    const [permRows]: any = await pool.query(`
-      SELECT p.code as name 
-          FROM role_permissions rp
-      JOIN permissions p ON p.code = rp.permission
-      WHERE rp.roleId = ?
-    `, [actorRoleId]);
-    
-    const permissions = permRows.map((r: any) => r.name);
-    
-    if (permissions.includes('ALL') || permissions.includes('MANAGE_ROLES') || permissions.includes('MANAGE_USERS') || actorRoleId === 'TENANT_ADMIN') {
-      if (actorTenantId) {
-        const [tenantScopedRoles]: any = await pool.query("SELECT id FROM roles WHERE tenantId = ? AND scope = 'TENANT'", [actorTenantId]);
-        assignableIds = assignableIds.concat(tenantScopedRoles.map((r: any) => r.id));
-      }
+    if (isSuperAdmin) {
+      return candidateRoles.map((r: any) => r.id);
     }
 
-    // De-duplicate
-    return Array.from(new Set(assignableIds));
+    // Match on role_assignment_policies for Tenant Admin
+    const [policyRows]: any = await pool.query(
+      "SELECT assignableRoleId FROM role_assignment_policies WHERE assignerRoleId = 'TENANT_ADMIN' OR assignerRoleId = ?",
+      [actorRoleId]
+    );
+
+    const allowedTargets = new Set<string>(policyRows.map((p: any) => p.assignableRoleId));
+    if (allowedTargets.has('SALES_REPRESENTATIVE')) allowedTargets.add('SALES_REP');
+    if (allowedTargets.has('SALES_REP')) allowedTargets.add('SALES_REPRESENTATIVE');
+
+    const allowedRoles = candidateRoles.filter((r: any) => {
+      if (allowedTargets.size > 0) {
+        return allowedTargets.has(r.id) || allowedTargets.has(r.code);
+      }
+      return r.code !== 'TENANT_ADMIN';
+    });
+
+    return Array.from(new Set(allowedRoles.map((r: any) => r.id as string)));
   } catch (err: any) {
-    console.error('Error in getAssignableRoles:', err.message);
+    console.error('Error in getAssignableRolesForTenant:', err.message);
     return [];
   }
 };
+
+export const getAssignableRoles = getAssignableRolesForTenant;
 
 rolesRoutes.get('/assignable', async (req: any, res: any) => {
   const actorRole = (req as any).userRole;
@@ -63,7 +87,7 @@ rolesRoutes.get('/assignable', async (req: any, res: any) => {
   const targetTenant = await validateTargetTenant(req, res, pool, actorTenant);
   if (targetTenant === false) return;
 
-  const assignableRoleIds = await getAssignableRoles(pool, actorRole, actorTenant, targetTenant);
+  const assignableRoleIds = await getAssignableRolesForTenant(pool, actorRole, actorTenant, targetTenant);
   if (assignableRoleIds.length === 0) return res.json([]);
   
   const placeholders = assignableRoleIds.map(() => '?').join(',');
@@ -72,8 +96,8 @@ rolesRoutes.get('/assignable', async (req: any, res: any) => {
       `SELECT r.id, r.name, COALESCE(rds.scope, 'TEAM') as scope 
        FROM roles r 
        LEFT JOIN role_data_scopes rds ON r.id = rds.roleId 
-       WHERE r.id IN (${placeholders})`, 
-      assignableRoleIds
+       WHERE r.id IN (${placeholders}) AND (r.tenantId = ? OR (r.tenantId = 'SYSTEM' AND r.id = 'TENANT_ADMIN'))`, 
+      [...assignableRoleIds, targetTenant]
     );
     res.json(roles);
   } catch (e) {

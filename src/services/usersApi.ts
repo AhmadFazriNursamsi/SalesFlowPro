@@ -29,7 +29,7 @@ export const usersApi = {
     }
   },
 
-  saveUser: async (user: User, isNew: boolean = true): Promise<{ success: boolean, error?: string, code?: string }> => {
+  saveUser: async (user: User, isNew: boolean = true): Promise<{ success: boolean, error?: string, code?: string, userId?: string, user?: any }> => {
     try {
       const res = await fetch(`${API_BASE}${isNew ? '/tenant/users' : `/users/${user.id}`}`, {
         method: isNew ? 'POST' : 'PUT',
@@ -40,7 +40,7 @@ export const usersApi = {
       if (!res.ok) {
         return { success: false, error: data.error || 'Failed to save user', code: data.code };
       }
-      return { success: true };
+      return { success: true, userId: data.user?.id || data.userId, user: data.user };
     } catch (err: any) {
       console.error(err);
       return { success: false, error: err.message || 'Network error' };

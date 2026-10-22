@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './env';
+import { waitForDatabase } from './db';
 
 import { authRoutes } from './routes/auth.routes';
 import { analyticsRoutes } from './routes/analytics.routes';
@@ -94,8 +95,15 @@ app.use((err: any, req: any, res: any, next: any) => {
 
 if (require.main === module) {
   const port = env.PORT || 5000;
-  app.listen(port, () => {
-    console.log('Server listening on port ' + port);
-    startVisitReminderScheduler();
-  });
+  waitForDatabase()
+    .then(() => {
+      app.listen(port, () => {
+        console.log('Server listening on port ' + port);
+        startVisitReminderScheduler();
+      });
+    })
+    .catch((err) => {
+      console.error('[Startup Fatal] Could not connect to database after retries:', err.message);
+      process.exit(1);
+    });
 }

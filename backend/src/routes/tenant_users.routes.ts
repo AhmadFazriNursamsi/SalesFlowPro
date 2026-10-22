@@ -2,39 +2,13 @@ import { Router } from 'express';
 import { pool } from '../db';
 import { validateTargetTenant } from '../utils/scope';
 import bcrypt from 'bcryptjs';
+import { getAssignableRolesForTenant } from './roles.routes';
 
 export const tenantUsersRoutes = Router();
 
-// Re-use the getAssignableRoles logic (simplified to query here or imported if exported)
-// Actually we can just query it here directly for the POST logic to keep it modular.
 const isRoleAssignable = async (pool: any, actorRoleId: string, actorTenantId: string | null, targetTenantId: string, roleId: string) => {
-  if (actorRoleId === 'SUPER_ADMIN') {
-    const [tenantRoleRows]: any = await pool.query("SELECT id FROM roles WHERE tenantId = ? AND scope = 'TENANT'", [targetTenantId]);
-    const validRoles = tenantRoleRows.map((r: any) => r.id);
-    return validRoles.includes(roleId);
-  }
-
-  // Check policy
-  const [rows]: any = await pool.query('SELECT assignableRoleId as roleId FROM role_assignment_policies WHERE assignerRoleId = ?', [actorRoleId]);
-  let assignableIds = rows.map((r: any) => r.roleId);
-
-  // Check MANAGE_USERS / MANAGE_ROLES capability
-  const [permRows]: any = await pool.query(`
-    SELECT p.name 
-    FROM role_permissions rp
-    JOIN permissions p ON p.id = rp.permissionId
-    WHERE rp.roleId = ?
-  `, [actorRoleId]);
-  const permissions = permRows.map((r: any) => r.name);
-  
-  if (permissions.includes('ALL') || permissions.includes('MANAGE_ROLES') || permissions.includes('MANAGE_USERS') || actorRoleId === 'TENANT_ADMIN') {
-    if (actorTenantId && actorTenantId === targetTenantId) {
-      const [tenantScopedRoles]: any = await pool.query("SELECT id FROM roles WHERE tenantId = ? AND scope = 'TENANT'", [actorTenantId]);
-      assignableIds = assignableIds.concat(tenantScopedRoles.map((r: any) => r.id));
-    }
-  }
-
-  return assignableIds.includes(roleId);
+  const assignableRoleIds = await getAssignableRolesForTenant(pool, actorRoleId, actorTenantId, targetTenantId);
+  return assignableRoleIds.includes(roleId);
 };
 
 tenantUsersRoutes.post('/', async (req: any, res: any) => {
@@ -46,18 +20,20 @@ tenantUsersRoutes.post('/', async (req: any, res: any) => {
   if ((!actorTenant && !isPlatformUser) || !actorRole) return res.status(401).json({ error: 'Unauthorized' });
   if (!email || !email.trim()) return res.status(400).json({ error: 'Email is required' });
   if (!password || password.trim().length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
-  
-  const targetTenant = await validateTargetTenant(req, res, pool, actorTenant);
-  if (targetTenant === false) return;
+  if (!roleId || !roleId.trim()) return res.status(400).json({ error: 'Role is required' });
 
-  const roleAssignable = await isRoleAssignable(pool, actorRole, actorTenant, targetTenant, roleId);
-  if (!roleAssignable) {
-    return res.status(403).json({ error: 'Role assignment not permitted by policy.' });
-  }
-
-  const connection = await pool.getConnection();
-  await connection.beginTransaction();
   try {
+    const targetTenant = await validateTargetTenant(req, res, pool, actorTenant);
+    if (targetTenant === false) return;
+
+    const roleAssignable = await isRoleAssignable(pool, actorRole, actorTenant, targetTenant, roleId);
+    if (!roleAssignable) {
+      return res.status(403).json({ error: 'Role assignment not permitted for this organization.', code: 'ROLE_NOT_ASSIGNABLE' });
+    }
+
+    const connection = await pool.getConnection();
+    await connection.beginTransaction();
+    try {
     const trimmedEmail = email.trim().toLowerCase();
     const [existingUserRows]: any = await connection.query('SELECT * FROM users WHERE email = ? FOR UPDATE', [trimmedEmail]);
     
@@ -139,11 +115,18 @@ tenantUsersRoutes.post('/', async (req: any, res: any) => {
         status: 'ACTIVE'
       }
     });
+    } catch (err: any) {
+      await connection.rollback();
+      if (err.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({ error: 'User is already a member of this tenant.', code: 'USER_ALREADY_MEMBER' });
+      }
+      console.error('Database transaction error in POST /api/tenant/users:', err.message);
+      res.status(500).json({ error: 'Failed to create tenant user', code: 'INTERNAL_SERVER_ERROR' });
+    } finally {
+      connection.release();
+    }
   } catch (err: any) {
-    await connection.rollback();
     console.error('Error in POST /api/tenant/users:', err.message);
-    res.status(500).json({ error: 'Internal Server Error' });
-  } finally {
-    connection.release();
+    res.status(500).json({ error: 'Failed to process user creation request', code: 'INTERNAL_SERVER_ERROR' });
   }
 });

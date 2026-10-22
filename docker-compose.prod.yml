@@ -23,3 +23,5 @@ services:
 volumes:
   salesflow-storage:
     driver: local
+  salesflow-db-data:
+    driver: local

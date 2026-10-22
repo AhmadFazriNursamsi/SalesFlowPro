@@ -1,4 +1,53 @@
 services:
+  db:
+    image: mysql:8.0
+    container_name: salesflowpro-db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-db_salesflow_pro}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpassword}
+      MYSQL_USER: ${DB_USER:-salesflow}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-salesflowpass}
+    volumes:
+      - salesflow-db-data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    networks:
+      - salesflow-network
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root --password=$${MYSQL_ROOT_PASSWORD:-rootpassword} || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: salesflowpro-backend
+    expose:
+      - "5000"
+    ports:
+      - "5000:5000"
+    env_file:
+      - ./backend/.env
+    volumes:
+      - salesflow-storage:/app/storage
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:5000/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - salesflow-network
+
   frontend:
     build:
       context: .
@@ -9,21 +58,12 @@ services:
     depends_on:
       backend:
         condition: service_started
-    restart: unless-stopped
-    networks:
-      - salesflow-network
-
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: salesflowpro-backend
-    expose:
-      - "5000"
-    env_file:
-      - ./backend/.env
-    volumes:
-      - salesflow-storage:/app/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3100/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
     networks:
       - salesflow-network
@@ -34,4 +74,6 @@ networks:
 
 volumes:
   salesflow-storage:
+    driver: local
+  salesflow-db-data:
     driver: local

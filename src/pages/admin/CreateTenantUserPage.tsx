@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { Tenant, User, UserRole, UserStatus } from '../../types';
 import { useAuth } from '../../context/AuthContext';
@@ -10,7 +10,7 @@ export const CreateTenantUserPage: React.FC = () => {
   const { currentTenant: authTenant, currentUser } = useAuth();
 
   const paramTenantId = searchParams.get('tenantId');
-  const [selectedTenantId] = useState<string | null>(paramTenantId);
+  const [selectedTenantId] = useState<string | null>(paramTenantId || (authTenant ? authTenant.id : null));
   const [activeTenant, setActiveTenant] = useState<Tenant | null>(null);
 
   const [isLoadingContext, setIsLoadingContext] = useState(true);
@@ -19,6 +19,16 @@ export const CreateTenantUserPage: React.FC = () => {
   const [roleOptions, setRoleOptions] = useState<{id: string, name: string, scope: string}[]>([]);
   const [teamsList, setTeamsList] = useState<{id: string, name: string}[]>([]);
   const [selectedTeamId, setSelectedTeamId] = useState<string>('');
+
+  const deduplicatedRoleOptions = useMemo(() => {
+    const seen = new Set<string>();
+    return roleOptions.filter((r) => {
+      const key = (r.name || '').trim().toLowerCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [roleOptions]);
 
   useEffect(() => {
     if (!selectedTenantId) {
@@ -164,7 +174,7 @@ export const CreateTenantUserPage: React.FC = () => {
       return;
     }
 
-    const roleNameMap: Record<string, string> = roleOptions.reduce((acc: any, r) => {
+    const roleNameMap: Record<string, string> = deduplicatedRoleOptions.reduce((acc: any, r) => {
       acc[r.id] = r.name;
       return acc;
     }, {});
@@ -185,7 +195,7 @@ export const CreateTenantUserPage: React.FC = () => {
       setIsSubmitting(false);
       if (res.success) {
         const createdUser: User = {
-          id: (res as any).userId || `USR-${Date.now().toString().slice(-4)}`,
+          id: (res as any).userId || (res as any).user?.id || `USR-${Date.now().toString().slice(-4)}`,
           tenantId: activeTenant.id,
           firstName: firstName.trim(),
           lastName: lastName.trim(),
@@ -414,7 +424,7 @@ export const CreateTenantUserPage: React.FC = () => {
                   className="w-full px-3.5 py-2.5 border border-[#E1E1E1] rounded-lg text-xs focus:outline-none focus:border-[#4744e5] text-[#1a1c1c] appearance-none cursor-pointer bg-white"
                 >
                   <option value="" disabled>Select a role...</option>
-                  {roleOptions.map((r) => (
+                  {deduplicatedRoleOptions.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name}
                     </option>
