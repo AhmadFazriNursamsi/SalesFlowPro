@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { masterDataApi } from '../../services/masterDataApi';
@@ -8,6 +8,7 @@ import { usersApi } from '../../services/usersApi';
 import { formatDate } from '../../utils/formatters';
 import { CreateFollowUpModal } from '../../components/followups/CreateFollowUpModal';
 import { canAccessAllScope } from '../../utils/roleUtils';
+import { Avatar } from '../../components/common/Avatar';
 
 export function formatTaskSourceType(sourceType?: string | null): string {
   const s = String(sourceType || '').toUpperCase();
@@ -821,17 +822,12 @@ export const TasksPage: React.FC = () => {
                       {/* Assignee / PIC */}
                       <td className="px-5 py-4">
                         <div className="flex items-center gap-2">
-                          {t.picAvatar ? (
-                            <img
-                              src={t.picAvatar}
-                              alt={t.picName || 'PIC'}
-                              className="w-6 h-6 rounded-full object-cover border border-[#E1E1E1]"
-                            />
-                          ) : (
-                            <div className="w-6 h-6 rounded-full bg-slate-200 text-[#464555] font-bold text-[10px] flex items-center justify-center border border-[#E1E1E1]">
-                              {(t.picName || 'U').charAt(0).toUpperCase()}
-                            </div>
-                          )}
+                          <Avatar
+                            src={t.picAvatar}
+                            name={t.picName}
+                            size="xs"
+                            userId={t.picId}
+                          />
                           <span className="font-medium text-[#1a1c1c]">{t.picName || 'Unassigned'}</span>
                         </div>
                       </td>

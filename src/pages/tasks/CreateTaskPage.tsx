@@ -5,6 +5,7 @@ import { masterDataApi } from '../../services/masterDataApi';
 import { User, Customer, Visit, Project, TaskPriority, MasterDataItem } from '../../types';
 import { crmApi } from '../../services/crmApi';
 import { usersApi } from '../../services/usersApi';
+import { Avatar } from '../../components/common/Avatar';
 
 export const CreateTaskPage: React.FC = () => {
   const navigate = useNavigate();
@@ -290,13 +291,12 @@ export const CreateTaskPage: React.FC = () => {
                 >
                   {selectedPic ? (
                     <div className="flex items-center gap-2">
-                      {selectedPic.avatar ? (
-                        <img src={selectedPic.avatar} alt={selectedPic.name} className="w-6 h-6 rounded-full object-cover" />
-                      ) : (
-                        <div className="w-6 h-6 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center text-xs font-bold">
-                          {selectedPic.name.charAt(0)}
-                        </div>
-                      )}
+                      <Avatar
+                        src={selectedPic.avatar}
+                        name={selectedPic.name}
+                        size="xs"
+                        userId={selectedPic.id}
+                      />
                       <span className="text-sm font-semibold text-[#1a1c1c]">{selectedPic.name}</span>
                     </div>
                   ) : (
@@ -339,13 +339,13 @@ export const CreateTaskPage: React.FC = () => {
                           }`}
                         >
                           <div className="flex items-start gap-3">
-                            {user.avatar ? (
-                              <img src={user.avatar} alt={user.name} className="w-10 h-10 rounded-full object-cover shrink-0" />
-                            ) : (
-                              <div className="w-10 h-10 rounded-full bg-slate-200 text-slate-600 flex items-center justify-center font-bold shrink-0">
-                                {user.name.charAt(0)}
-                              </div>
-                            )}
+                            <Avatar
+                              src={user.avatar}
+                              name={user.name}
+                              size="md"
+                              userId={user.id}
+                              className="shrink-0"
+                            />
                             <div className="flex-1 min-w-0">
                               <div className="flex justify-between items-start mb-1">
                                 <div className="text-sm font-bold text-[#1a1c1c] truncate">{user.name}</div>

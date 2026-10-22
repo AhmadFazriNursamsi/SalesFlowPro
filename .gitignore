@@ -33,6 +33,7 @@ pnpm-debug.log*
 !backend/test_uat_team_members.cjs
 !backend/test_uat_user_profile_security.cjs
 !backend/test_uat_ai_provider_gateway.cjs
+!backend/test_tasks_avatar_resilience.cjs
 *.patch
 FETCH_HEAD
 scratch/

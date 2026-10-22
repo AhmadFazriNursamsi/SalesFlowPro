@@ -123,7 +123,7 @@ export const MasterDataPage: React.FC = () => {
     loadData(selectedCategory);
   }, [selectedCategory, effectiveTenantId]);
 
-  const handleSelectCategory = (cat: MasterDataItem['category'] | 'visit_reminder_defaults') => {
+  const handleSelectCategory = (cat: MasterDataItem['category'] | 'visit_reminder_defaults' | 'ai_providers') => {
     setSelectedCategory(cat);
     setDeleteError(null);
   };

@@ -17,3 +17,9 @@ services:
   backend:
     image: ghcr.io/tbcoding31/salesflowpro-backend:${IMAGE_TAG:-latest}
     restart: always
+    volumes:
+      - salesflow-storage:/app/storage
+
+volumes:
+  salesflow-storage:
+    driver: local

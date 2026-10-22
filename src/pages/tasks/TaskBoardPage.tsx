@@ -1,8 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Task, Customer, TaskStatus, Project } from '../../types';
 import { crmApi } from '../../services/crmApi';
+import { Avatar } from '../../components/common/Avatar';
 
 export const TaskBoardPage: React.FC = () => {
   const navigate = useNavigate();
@@ -34,7 +35,7 @@ export const TaskBoardPage: React.FC = () => {
     }
   };
 
-  React.useEffect(() => {
+  useEffect(() => {
     loadData();
   }, [tenantId]);
 
@@ -408,15 +409,17 @@ export const TaskBoardPage: React.FC = () => {
                         </div>
                         
                         {/* PIC Avatar */}
-                        {t.picAvatar && (
+                        {t.picName && (
                           <div className="flex items-center gap-1.5" title={t.picName}>
                             <span className="text-[10px] font-medium text-[#767587] hidden group-hover:block transition-all">
                               {t.picName.split(' ')[0]}
                             </span>
-                            <img
+                            <Avatar
                               src={t.picAvatar}
-                              alt={t.picName}
-                              className="w-6 h-6 rounded-full object-cover border border-white shadow-sm ring-1 ring-slate-100"
+                              name={t.picName}
+                              size="xs"
+                              userId={t.picId}
+                              className="border border-white shadow-sm ring-1 ring-slate-100"
                             />
                           </div>
                         )}

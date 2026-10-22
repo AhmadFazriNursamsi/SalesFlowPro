@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Task, Customer } from '../../types';
 import { crmApi } from '../../services/crmApi';
+import { Avatar } from '../../components/common/Avatar';
 
 export const TeamTasksPage: React.FC = () => {
   const navigate = useNavigate();
@@ -379,10 +380,11 @@ export const TeamTasksPage: React.FC = () => {
                       {/* PIC (Prominent) */}
                       <td className="px-5 py-4">
                         <div className="flex items-center gap-2.5 bg-slate-50 px-3 py-1.5 rounded-full border border-slate-100 w-fit">
-                          <img
-                            src={t.picAvatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=facearea&facepad=2&w=256&h=256&q=80'}
-                            alt={t.picName}
-                            className="w-6 h-6 rounded-full object-cover shadow-sm"
+                          <Avatar
+                            src={t.picAvatar}
+                            name={t.picName}
+                            size="xs"
+                            userId={t.picId}
                           />
                           <span className="font-bold text-[#1a1c1c] text-[11px] font-['Hanken_Grotesk'] tracking-wide">
                             {t.picName}

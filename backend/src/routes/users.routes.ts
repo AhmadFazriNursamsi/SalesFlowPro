@@ -12,7 +12,11 @@ import { logAudit } from '../utils/audit';
 export const usersRoutes = Router();
 
 // Storage directory for uploaded user avatars
-const AVATAR_STORAGE_DIR = path.resolve(__dirname, '../../storage/avatars');
+const AVATAR_STORAGE_DIR = process.env.AVATAR_STORAGE_DIR
+  ? path.resolve(process.env.AVATAR_STORAGE_DIR)
+  : (process.env.STORAGE_DIR
+    ? path.resolve(process.env.STORAGE_DIR, 'avatars')
+    : path.resolve(__dirname, '../../storage/avatars'));
 if (!fs.existsSync(AVATAR_STORAGE_DIR)) {
   fs.mkdirSync(AVATAR_STORAGE_DIR, { recursive: true });
 }

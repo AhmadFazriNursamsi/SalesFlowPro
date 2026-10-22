@@ -369,7 +369,7 @@ export interface Project {
   updatedAt: string;
 }
 
-export type ActivityType = 'CALL' | 'EMAIL' | 'MEETING' | 'VISIT' | 'NOTE' | 'WHATSAPP' | 'TASK' | 'PROJECT' | 'SYSTEM';
+export type ActivityType = 'CALL' | 'EMAIL' | 'MEETING' | 'VISIT' | 'NOTE' | 'WHATSAPP' | 'TASK' | 'PROJECT' | 'SYSTEM' | 'ACTIVITY';
 
 export interface Activity {
   id: string;
@@ -643,7 +643,9 @@ export interface PipelineVelocityResponse {
   comparisonPolicyConfigured: boolean;
   comparisonMinimumSampleSize: number | null;
   baselines: StageDurationBaseline[];
+  baselinesList?: StageDurationBaseline[];
   currentProjects: CurrentProjectVelocity[];
+  projectVelocities?: CurrentProjectVelocity[];
   coverage: {
     totalOpenProjectsInScope: number;
     projectsWithHistoryCount: number;
@@ -724,12 +726,13 @@ export interface ProjectInterventionsResponse {
     infoInterventionsCount: number;
   };
   currentProjects: EvaluatedProjectIntervention[];
+  items?: EvaluatedProjectIntervention[];
 }
 
 export interface MasterDataItem {
   id: string;
   tenantId?: string; // empty if global
-  category: 'customer_types' | 'customer_status' | 'customer_statuses' | 'visit_purposes' | 'task_priorities' | 'task_statuses' | 'project_stages' | 'departments' | 'positions' | 'task_types' | 'follow_up_types';
+  category: 'customer_types' | 'customer_status' | 'customer_statuses' | 'visit_purposes' | 'task_priorities' | 'task_statuses' | 'project_stages' | 'departments' | 'positions' | 'task_types' | 'follow_up_types' | 'visit_statuses';
   label: string;
   codeValue: string;
   code_value?: string;
@@ -970,6 +973,12 @@ export interface PipelineStageSummary {
   count: number;
   value: number;
   weightedValue: number;
+  stageKey?: string;
+  stageId?: string;
+  stageCode?: string;
+  pipelineValue?: number;
+  projectCount?: number;
+  commercialOutcome?: string;
 }
 
 export interface RepPipelineSummary {
@@ -1096,6 +1105,8 @@ export interface ProjectInterventionHistoryResponse {
     historyCoverageStartAt?: string | null;
   };
   episodes: ProjectInterventionEpisode[];
+  items?: ProjectInterventionEpisode[];
+  timeline?: ProjectInterventionEpisode[];
 }
 
 export interface PolicyAnalyticsItem {
@@ -1227,6 +1238,7 @@ export interface InterventionAnalyticsResponse {
     revisionIdentityCoveragePercent?: number | null;
   };
   policyBreakdown: PolicyAnalyticsItem[];
+  resolution?: PolicyAnalyticsItem[];
   projectBreakdown: ProjectRecurrenceAnalyticsItem[];
   repBreakdown: RepAnalyticsItem[];
 }

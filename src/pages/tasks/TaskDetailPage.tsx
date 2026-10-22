@@ -6,6 +6,8 @@ import { crmApi } from '../../services/crmApi';
 import { usersApi } from '../../services/usersApi';
 import { formatDate } from '../../utils/formatters';
 import { CreateFollowUpModal } from '../../components/followups/CreateFollowUpModal';
+import { getTaskSourceBadgeClass, formatTaskSourceType } from './TasksPage';
+import { Avatar } from '../../components/common/Avatar';
 
 export const TaskDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -19,6 +21,41 @@ export const TaskDetailPage: React.FC = () => {
   const [followups, setFollowups] = useState<any[]>([]);
   const [comment, setComment] = useState('');
   const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
+
+  const combinedHistory = useMemo(() => {
+    const list: Array<{
+      id: string;
+      title: string;
+      description?: string;
+      timestamp: string;
+      userName: string;
+      isFollowUp?: boolean;
+    }> = [];
+
+    taskHistory.forEach(h => {
+      list.push({
+        id: `th-${h.id || Math.random()}`,
+        title: h.action || h.title || 'Task Activity',
+        description: h.description,
+        timestamp: h.timestamp || h.createdAt || new Date().toISOString(),
+        userName: h.userName || 'System',
+        isFollowUp: false
+      });
+    });
+
+    followups.forEach(f => {
+      list.push({
+        id: `fu-${f.id || Math.random()}`,
+        title: `Follow-up: ${f.title || f.subject || f.notes || 'Follow-up'}`,
+        description: f.notes || f.outcome || undefined,
+        timestamp: f.createdAt || f.followUpDate || new Date().toISOString(),
+        userName: f.picName || f.createdByName || 'System',
+        isFollowUp: true
+      });
+    });
+
+    return list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }, [taskHistory, followups]);
 
   // Reassign Modal State
   const [showReassignModal, setShowReassignModal] = useState(false);
@@ -446,13 +483,13 @@ export const TaskDetailPage: React.FC = () => {
               <div className="p-4 bg-indigo-50/50 border border-indigo-100 rounded-xl">
                 <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider block mb-2">PIC (Person In Charge)</span>
                 <div className="flex items-center gap-3">
-                  {task.picAvatar ? (
-                    <img src={task.picAvatar} alt={task.picName} className="w-10 h-10 rounded-full object-cover border-2 border-white shadow-sm" />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-indigo-200 text-indigo-700 flex items-center justify-center font-bold text-lg shadow-sm">
-                      {(task.picName || 'U').charAt(0)}
-                    </div>
-                  )}
+                  <Avatar
+                    src={task.picAvatar}
+                    name={task.picName}
+                    size="lg"
+                    userId={task.picId}
+                    className="border-2 border-white shadow-sm"
+                  />
                   <div>
                     <div className="text-sm font-bold text-[#1a1c1c]">{task.picName}</div>
                     <div className="text-[10px] text-indigo-600 font-medium cursor-pointer hover:underline">View Profile</div>
@@ -558,13 +595,12 @@ export const TaskDetailPage: React.FC = () => {
                 {currentPic && (
                   <div className="bg-white border border-[#E1E1E1] rounded-xl p-4 flex items-center justify-between">
                     <div className="flex items-center gap-3">
-                      {currentPic.avatar ? (
-                        <img src={currentPic.avatar} alt={currentPic.name} className="w-10 h-10 rounded-full object-cover" />
-                      ) : (
-                        <div className="w-10 h-10 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center font-bold">
-                          {currentPic.name.charAt(0)}
-                        </div>
-                      )}
+                      <Avatar
+                        src={currentPic.avatar}
+                        name={currentPic.name}
+                        size="lg"
+                        userId={currentPic.id}
+                      />
                       <div>
                         <div className="text-sm font-bold text-[#1a1c1c] leading-tight">{currentPic.name}</div>
                         <div className="text-[10px] text-[#767587]">{currentPic.role.replace('_', ' ')}</div>
@@ -626,13 +662,12 @@ export const TaskDetailPage: React.FC = () => {
                         </div>
                         
                         <div className="flex items-center gap-3">
-                          {user.avatar ? (
-                            <img src={user.avatar} alt={user.name} className="w-10 h-10 rounded-full object-cover" />
-                          ) : (
-                            <div className="w-10 h-10 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center font-bold">
-                              {user.name.charAt(0)}
-                            </div>
-                          )}
+                          <Avatar
+                            src={user.avatar}
+                            name={user.name}
+                            size="lg"
+                            userId={user.id}
+                          />
                           <div>
                             <div className="flex items-center gap-2 mb-0.5">
                               <span className="text-sm font-bold text-[#1a1c1c] leading-tight">{user.name}</span>
