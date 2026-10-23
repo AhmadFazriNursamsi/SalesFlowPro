@@ -41,12 +41,33 @@ import { tenantMiddleware } from './middleware/tenant';
 
 export const app = express();
 
-// Trust the immediate reverse proxy for correct client IP
-app.set('trust proxy', 1);
-
+// Trust reverse proxies (host reverse proxy and frontend Nginx container)
+app.set('trust proxy', true);
 
 app.use(helmet());
-app.use(cors());
+
+// Configure CORS allowed origins (supports comma-separated list from env)
+const allowedOrigins = (env.CORS_ORIGIN || process.env.CORS_ORIGIN || process.env.APP_URL || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (curl, same-origin SPA navigation, server-to-server)
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.length === 0 || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      if (origin === 'https://salesflow.aplikasi-big.com' || origin.startsWith('http://localhost:')) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    credentials: true,
+  })
+);
 app.use(express.json());
 
 app.get('/api/health', (req, res) => res.status(200).send('OK'));

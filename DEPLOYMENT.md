@@ -144,13 +144,96 @@ chmod +x deploy.sh
 
 ---
 
-## 6. Healthchecks and Monitoring
+## 6. Host Reverse Proxy (Nginx) & SSL Setup (`salesflow.aplikasi-big.com`)
+
+In production, HTTPS is terminated on the host server's Nginx reverse proxy, which forwards requests locally to the SalesFlow Pro frontend container listening on `127.0.0.1:3100`.
+
+### A. Host Nginx Server Block Configuration
+
+Create `/etc/nginx/sites-available/salesflow.aplikasi-big.com.conf`:
+
+```nginx
+# HTTP — redirect all traffic to HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name salesflow.aplikasi-big.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# HTTPS — reverse proxy to SalesFlow Pro container
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name salesflow.aplikasi-big.com;
+
+    # SSL Certificates (managed by Let's Encrypt / Certbot)
+    ssl_certificate /etc/letsencrypt/live/salesflow.aplikasi-big.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/salesflow.aplikasi-big.com/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    # Allow avatar and evidence uploads up to 25MB
+    client_max_body_size 25M;
+
+    # Reverse proxy to frontend container (port 3100)
+    location / {
+        proxy_pass http://127.0.0.1:3100;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+
+        # WebSocket support
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+### B. Enable Site and Obtain Free SSL with Certbot
+
+1. **Enable the virtual host:**
+   ```bash
+   sudo ln -s /etc/nginx/sites-available/salesflow.aplikasi-big.com.conf /etc/nginx/sites-enabled/
+   sudo nginx -t
+   sudo systemctl reload nginx
+   ```
+
+2. **Obtain SSL certificate via Certbot:**
+   ```bash
+   sudo apt update && sudo apt install -y certbot python3-certbot-nginx
+   sudo certbot --nginx -d salesflow.aplikasi-big.com
+   ```
+
+3. **Verify automatic SSL renewal:**
+   ```bash
+   sudo certbot renew --dry-run
+   ```
+
+---
+
+## 7. Healthchecks and Monitoring
 
 Both frontend and backend include automated healthchecks configured in Docker:
 
 - **Backend Healthcheck:**
   ```bash
-  curl -f http://localhost:5000/api/health
+  curl -f http://127.0.0.1:5000/api/health
   # Response: OK (HTTP 200)
   ```
 
@@ -158,6 +241,12 @@ Both frontend and backend include automated healthchecks configured in Docker:
   ```bash
   curl -f http://localhost:3100/
   # Response: HTTP 200
+  ```
+
+- **Domain Healthcheck (External HTTPS):**
+  ```bash
+  curl -f https://salesflow.aplikasi-big.com/api/health
+  # Response: OK (HTTP 200)
   ```
 
 - **Inspect Container Health:**
@@ -178,7 +267,7 @@ Both frontend and backend include automated healthchecks configured in Docker:
 
 ---
 
-## 7. Zero-Data-Loss Updates
+## 8. Zero-Data-Loss Updates
 
 To update an existing installation without losing database data, uploaded evidence, or user avatars:
 
@@ -202,7 +291,7 @@ To update an existing installation without losing database data, uploaded eviden
 
 ---
 
-## 8. Rollback Procedures
+## 9. Rollback Procedures
 
 If a rollback to the verified checkpoint tag is required:
 

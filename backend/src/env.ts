@@ -23,6 +23,8 @@ export const env = {
   DB_PASSWORD: process.env.DB_PASSWORD || '',
   DB_NAME: dbName,
   AUTH_SESSION_TTL_HOURS: parsedTtl,
+  APP_URL: process.env.APP_URL || process.env.FRONTEND_URL || 'https://salesflow.aplikasi-big.com',
+  CORS_ORIGIN: process.env.CORS_ORIGIN || '',
   // AI Provider Secrets (Server-side only, never sent to client or database)
   AI_SECRET_ENCRYPTION_KEY: process.env.AI_SECRET_ENCRYPTION_KEY || '',
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
