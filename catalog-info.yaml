@@ -4,7 +4,7 @@ metadata:
   name: salesflowpro
   description: "CRM penjualan dan pengelolaan aktivitas multi-tenant"
 spec:
-  owner: tbcoding31
+  owner: ara
 ---
 apiVersion: backstage.io/v1alpha1
 kind: Component
@@ -17,7 +17,7 @@ metadata:
 spec:
   type: website
   lifecycle: production
-  owner: tbcoding31
+  owner: ara
   system: salesflowpro
   dependsOn:
     - component:default/salesflowpro-backend
@@ -33,7 +33,7 @@ metadata:
 spec:
   type: service
   lifecycle: production
-  owner: tbcoding31
+  owner: ara
   system: salesflowpro
   dependsOn:
     - resource:default/salesflowpro-database
@@ -45,5 +45,5 @@ metadata:
   description: "Database MySQL untuk data SalesFlow Pro"
 spec:
   type: database
-  owner: tbcoding31
+  owner: ara
   system: salesflowpro
