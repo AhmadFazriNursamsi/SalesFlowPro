@@ -1,0 +1,49 @@
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: salesflowpro
+  description: "CRM penjualan dan pengelolaan aktivitas multi-tenant"
+spec:
+  owner: tbcoding31
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: salesflowpro-frontend
+  description: "Web SalesFlow Pro (React dan Vite)"
+  annotations:
+    github.com/project-slug: tbcoding31/SalesFlowPro
+    backstage.io/source-location: url:https://github.com/tbcoding31/SalesFlowPro/
+spec:
+  type: website
+  lifecycle: production
+  owner: tbcoding31
+  system: salesflowpro
+  dependsOn:
+    - component:default/salesflowpro-backend
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: salesflowpro-backend
+  description: "API SalesFlow Pro (Node.js dan Express)"
+  annotations:
+    github.com/project-slug: tbcoding31/SalesFlowPro
+    backstage.io/source-location: url:https://github.com/tbcoding31/SalesFlowPro/
+spec:
+  type: service
+  lifecycle: production
+  owner: tbcoding31
+  system: salesflowpro
+  dependsOn:
+    - resource:default/salesflowpro-database
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: salesflowpro-database
+  description: "Database MySQL untuk data SalesFlow Pro"
+spec:
+  type: database
+  owner: tbcoding31
+  system: salesflowpro
